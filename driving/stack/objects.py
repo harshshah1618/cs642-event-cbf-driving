@@ -75,7 +75,8 @@ class StackObjectDriver:
         return True
 
     def act(self):
-        self.system.lanes.enabled = self.planner == "rule"
+        # Lane changes run only if the stack allows them (ablation) and no object answer holds.
+        self.system.lanes.enabled = self.system.config.lanes.lane_changes and self.planner == "rule"
         self.system.set_semantic_lease(stop=self.hold, careful=self.careful)
         return self.system.act()
 

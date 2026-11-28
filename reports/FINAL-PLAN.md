@@ -47,7 +47,7 @@ genuinely new rows run, on the same test maps.
 | Row | |
 |---|---|
 | R2-R17 on the new stack | seed 0 must reproduce the reused rows (a check); seeds 1-2 are new |
-| R21 perfect-knowledge lane chooser, R22 random | new |
+| R22 random lane chooser | new (R21 perfect-knowledge chooser dropped, see notes) |
 | O4-O8 object-scene controls with the PPO driver at 36 km/h | the old ones used the hand-written driver at 30 km/h |
 
 ### New, paid (Modal GPU)
@@ -80,3 +80,11 @@ same driver on the same maps.
   on development maps. PPO-Lag 5M (cost limit 1.0) learned to leave the road early (median test
   drive 149-192 steps, most drives end out-of-road with cost exactly 1); CPO 5M was still improving
   at its last epoch.
+- R21 (perfect-knowledge lane chooser) dropped after the development run: it is not an upper bound
+  with a LiDAR safety filter. Where cones stand just across the lane line (2.25 m from our lane's
+  centre), the truth says "our lane is clear" but LiDAR counts the cones in our lane, so the filter
+  brakes and the car waits; the LiDAR rule moves away instead. (Also: LiDAR perception is
+  conservative about objects near a lane line.)
+- Bug found by the development run and fixed: the object-planner wrapper re-enabled lane changes
+  every step, so "no lane changes" did nothing in the new runner (dev: 96% -> 50% finished after
+  the fix; the earlier test result, 55.5%, came from the old code and is unaffected).

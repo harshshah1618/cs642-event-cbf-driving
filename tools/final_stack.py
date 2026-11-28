@@ -67,7 +67,8 @@ ROWS = {
     "R20": row("Lane chooser: VLM, camera only", "roads",
                chooser=dict(kind="model", variant="v1", reason=True, front_only=True), gpu=True,
                driver_seeds=(0,)),
-    "R21": row("Lane chooser: perfect knowledge (privileged)", "roads", chooser=dict(kind="perfect")),
+    # R21 (perfect-knowledge chooser) dropped: with a LiDAR filter it deadlocks rather than bounds
+    # (truth says "lane clear" where LiDAR sees cones by the lane line, and the filter brakes).
     "R22": row("Lane chooser: random", "roads", chooser=dict(kind="random")),
     "B1": row("IDM (simulator object list)", "roads", baseline=("idm", {})),
     "B2": row("MetaDrive PPO expert", "roads", baseline=("upstream_expert", {})),
@@ -120,13 +121,11 @@ def make_answerer(name, scene, latency=0.2):
 
 
 def make_chooser(spec):
-    from driving.stack.choosers import PerfectChooser, RandomChooser
+    from driving.stack.choosers import RandomChooser
     if spec is None:
         return None
     if spec["kind"] == "random":
         return RandomChooser()
-    if spec["kind"] == "perfect":
-        return PerfectChooser()
     raise ValueError(f"{spec['kind']} chooser needs the GPU runner")
 
 
