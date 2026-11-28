@@ -153,6 +153,13 @@ class UnifiedEscalatingDriver:
         pass
 
 
+def _object_tracker(driver):
+    """LiDAR object tracks: the stack exposes them directly; the old system keeps them in its core."""
+    if hasattr(driver, "object_tracker"):
+        return driver.object_tracker
+    return getattr(getattr(getattr(driver, "system", None), "_core", None), "crossing", None)
+
+
 class Escalation:
     def __init__(self, cfg: EscalationConfig, vlm=None, detector=None, hi_capture=None):
         if cfg.trigger != "none" and vlm is None:
@@ -284,7 +291,7 @@ class Escalation:
                 fired.append("cbf-stall")
         self.last_interventions = driver.interventions
         if "lidar" in cfg.trigger:
-            guard = getattr(getattr(getattr(driver, "system", None), "_core", None), "crossing", None)
+            guard = _object_tracker(driver)
             if guard is not None:
                 for t in guard.static_objects():
                     x, y = float(t["p"][0]), float(t["p"][1])
@@ -357,7 +364,7 @@ class Escalation:
         # 4. Ask the VLM (synchronous in wall time, delayed in simulation time).
         if image is None and state is None:
             image, state = capture()
-        guard = getattr(getattr(getattr(driver, "system", None), "_core", None), "crossing", None)
+        guard = _object_tracker(driver)
         if "lidar-object" in fired:
             self.asked_tracks.add(self.lidar_candidate)
             key = self.lidar_candidate
@@ -412,14 +419,18 @@ def run_episode(env, seed, placements, cfg, vlm=None, detector=None, render=Fals
     objs = [place(env, p) for p in placements]
     primary = next((o for o in objs if o is not None), None)
     lidar_obs = None
-    if driver_kind == "unified":
+    if driver_kind in ("unified", "stack"):
         if isinstance(obs, dict) or np.asarray(obs).shape != (259,):
             from metadrive.obs.state_obs import LidarStateObservation
             lidar_obs = LidarStateObservation(env.config)
             obs_259 = lidar_obs.observe(env.agent)
         else:
             obs_259 = obs
-        driver = UnifiedEscalatingDriver(obs_259, **(driver_kwargs or {}))
+        if driver_kind == "stack":
+            from driving.stack.objects import StackObjectDriver
+            driver = StackObjectDriver(obs_259, **(driver_kwargs or {}))
+        else:
+            driver = UnifiedEscalatingDriver(obs_259, **(driver_kwargs or {}))
     else:
         driver = EscalatingDriver(env.agent, speed=30, **(driver_kwargs or {}))
     esc = Escalation(cfg, vlm, detector,
@@ -463,7 +474,7 @@ def run_episode(env, seed, placements, cfg, vlm=None, detector=None, render=Fals
             truth = relative(env.agent, primary) if primary is not None else None
             esc.step(now, driver, truth, capture, step % cfg.capture_every == 0)
             obs, _, terminated, truncated, info = env.step(driver.act())
-            if driver_kind == "unified":
+            if driver_kind in ("unified", "stack"):
                 obs_259 = lidar_obs.observe(env.agent) if lidar_obs is not None else obs
                 driver.on_observation(obs_259)
             cost += float(info["cost"])
