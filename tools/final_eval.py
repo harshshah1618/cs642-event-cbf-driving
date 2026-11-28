@@ -59,19 +59,21 @@ def methods(baselines: dict[str, list[str]]) -> list[tuple[str, str, dict]]:
     rows += [(f"Ours (shielded PPO v2 seed{i})", "unified_system", shielded[i]) for i in range(3)]
     rows += [(f"Ours (from-scratch PPO 1M seed{i})", "unified_system",
               dict(tracker="ppo", skill_checkpoint=SCRATCH.format(i))) for i in range(3)]
-    # One-switch ablations with the shielded PPO driver (seed 0)
-    rows += [
-        ("PPO driver ablation: no crossing guard", "unified_system", {**shielded[0], "crossing_guard": False}),
-        ("PPO driver ablation: no safety filter", "unified_system", {**shielded[0], "use_safety_filter": False}),
-        ("PPO driver ablation: no replanning", "unified_system",
-         {**shielded[0], "router": "none", "option_reserve_m": 0.0}),
-        ("PPO driver ablation: no blending", "unified_system", {**shielded[0], "blend_steps": 0}),
-    ]
-    # Delay sweep with the shielded PPO driver (seed 0) in place of the analytic one
-    for delay_s in (1, 2, 4, 6, 8):
-        for reserve in (6.5, 0.0):
-            rows.append((f"PPO driver: delay {delay_s}s, reserve {reserve:g} m", "unified_system",
-                         {**shielded[0], "decision_delay_steps": 10 * delay_s, "option_reserve_m": reserve}))
+    # One-switch ablations and delay sweep with each shielded PPO driver seed
+    # (seed 0 keeps its original row names; seeds 1-2 added 2026-11-28 so every table uses all 3 seeds)
+    for i in range(3):
+        pre = "PPO driver" if i == 0 else f"PPO driver seed{i}"
+        rows += [
+            (f"{pre} ablation: no crossing guard", "unified_system", {**shielded[i], "crossing_guard": False}),
+            (f"{pre} ablation: no safety filter", "unified_system", {**shielded[i], "use_safety_filter": False}),
+            (f"{pre} ablation: no replanning", "unified_system",
+             {**shielded[i], "router": "none", "option_reserve_m": 0.0}),
+            (f"{pre} ablation: no blending", "unified_system", {**shielded[i], "blend_steps": 0}),
+        ]
+        for delay_s in (1, 2, 4, 6, 8):
+            for reserve in (6.5, 0.0):
+                rows.append((f"{pre}: delay {delay_s}s, reserve {reserve:g} m", "unified_system",
+                             {**shielded[i], "decision_delay_steps": 10 * delay_s, "option_reserve_m": reserve}))
     for label, ckpts in baselines.items():
         for i, ckpt in enumerate(ckpts):
             rows.append((f"{label} seed{i}", "native_learned",
