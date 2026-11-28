@@ -93,7 +93,8 @@ def stack_small_gpu(task):
 
 
 @app.local_entrypoint()
-def main(maps: str = "dev", rows: str = "R1", driver_seeds: str = "", limit: int = 0):
+def main(maps: str = "dev", rows: str = "R1", driver_seeds: str = "", limit: int = 0,
+         skip_done: bool = False):
     import sys
     sys.path.insert(0, str(ROOT / "tools"))
     from final_stack import MAPS, ROWS, tasks_for
@@ -111,6 +112,15 @@ def main(maps: str = "dev", rows: str = "R1", driver_seeds: str = "", limit: int
                     continue
                 t["seeds"] = t["seeds"][:limit]
             tasks.append(t)
+    if skip_done:  # resume: leave out shards whose result file is already on the volume
+        done = set()
+        for k in keys:
+            try:
+                done |= {(k, Path(e.path).name) for e in volume.listdir(f"final-stack/{maps}/{k}")}
+            except Exception:  # noqa: BLE001 (folder not there yet)
+                pass
+        tasks = [t for t in tasks if (t["key"], f"d{t['driver_seed']}-{t.get('scene') or 'road'}-"
+                                                f"{t['seeds'][0]}.json") not in done]
     print(f"{len(tasks)} shards, {sum(len(t['seeds']) for t in tasks)} drives", flush=True)
     small = [t for t in tasks if ROWS[t["key"]]["answerer"] in ("clip", "ocr")]
     big = [t for t in tasks if t not in small]
