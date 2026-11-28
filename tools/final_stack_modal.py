@@ -93,7 +93,7 @@ def stack_small_gpu(task):
 
 
 @app.local_entrypoint()
-def main(maps: str = "dev", rows: str = "R1", driver_seeds: str = "0,1,2", limit: int = 0):
+def main(maps: str = "dev", rows: str = "R1", driver_seeds: str = "", limit: int = 0):
     import sys
     sys.path.insert(0, str(ROOT / "tools"))
     from final_stack import MAPS, ROWS, tasks_for
@@ -104,7 +104,8 @@ def main(maps: str = "dev", rows: str = "R1", driver_seeds: str = "0,1,2", limit
         raise SystemExit(f"{bad} are CPU rows: run them locally with tools/final_stack.py")
     tasks = []
     for k in keys:
-        for t in tasks_for(k, maps, tuple(int(x) for x in driver_seeds.split(","))):
+        seeds = tuple(int(x) for x in driver_seeds.split(",")) if driver_seeds else None
+        for t in tasks_for(k, maps, seeds):
             if limit:  # smoke: first `limit` maps of the first shard of each group only
                 if t["seeds"][0] != MAPS[maps][ROWS[k]["kind"]][0]:
                     continue

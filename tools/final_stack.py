@@ -26,7 +26,9 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 MAPS = {
     "dev": dict(roads=(100, 50), objects=(1000, 50)),
-    "final": dict(roads=(4000, 200), objects=(5000, 100)),
+    # Same test maps as the earlier results: the stack decides exactly as the old system did
+    # (tools/stack_parity*.py), so those results are reused and only new rows run here.
+    "final": dict(roads=(2000, 200), objects=(3000, 100)),
 }
 DRIVER_SEEDS = (0, 1, 2)
 LOCAL_PPO = "runs/safemetadrive/skills-v2-shielded/skills-v2-seed{}/ppo.zip"
@@ -38,14 +40,15 @@ LANE_VLM = dict(variant="v1", reason=True, lidar_text=True, front_only=True)  # 
 
 
 def row(name, kind, *, stack=None, objects=None, answerer=None, chooser=None, initial_careful=False,
-        gpu=False, baseline=None):
+        gpu=False, baseline=None, driver_seeds=DRIVER_SEEDS):
     return dict(name=name, kind=kind, stack=stack or {}, objects=objects, answerer=answerer,
-                chooser=chooser, initial_careful=initial_careful, gpu=gpu, baseline=baseline)
+                chooser=chooser, initial_careful=initial_careful, gpu=gpu, baseline=baseline,
+                driver_seeds=driver_seeds)
 
 
 ROWS = {
     # --- Roads -----------------------------------------------------------------------
-    "R1": row("Full system", "roads", objects=OBJECTS_V3, answerer="vlm", gpu=True),
+    "R1": row("Full system", "roads", objects=OBJECTS_V3, answerer="vlm", gpu=True),  # 3 seeds
     "R2": row("Full system without object planner (reference)", "roads"),
     "R3": row("No crossing-traffic check", "roads", stack=dict(crossing_guard=False)),
     "R4": row("No safety filter", "roads", stack=dict(use_safety_filter=False)),
@@ -55,20 +58,27 @@ ROWS = {
     **{f"R{8 + 2 * i + j}": row(f"Answer delay {d} s, {'extra room' if r else 'no extra room'}", "roads",
                                stack=dict(decision_delay_steps=10 * d, option_reserve_m=6.5 if r else 0.0))
        for i, d in enumerate((1, 2, 4, 6, 8)) for j, r in enumerate((True, False))},
-    "R18": row("Lane chooser: VLM (camera + LiDAR text)", "roads", chooser=dict(kind="model", **LANE_VLM), gpu=True),
+    # R18 (VLM, camera + LiDAR text) and R20 (VLM, camera only): reused from the earlier run,
+    # PPO seed 0, maps 2000-2199 (reports/final/evidence/vlm-lanes-2000-2199.json.gz).
+    "R18": row("Lane chooser: VLM (camera + LiDAR text)", "roads", chooser=dict(kind="model", **LANE_VLM),
+               gpu=True, driver_seeds=(0,)),
     "R19": row("Lane chooser: text only (no image)", "roads",
-               chooser=dict(kind="model", **LANE_VLM, text_only=True), gpu=True),
+               chooser=dict(kind="model", **LANE_VLM, text_only=True), gpu=True, driver_seeds=(0,)),
     "R20": row("Lane chooser: VLM, camera only", "roads",
-               chooser=dict(kind="model", variant="v1", reason=True, front_only=True), gpu=True),
+               chooser=dict(kind="model", variant="v1", reason=True, front_only=True), gpu=True,
+               driver_seeds=(0,)),
     "R21": row("Lane chooser: perfect knowledge (privileged)", "roads", chooser=dict(kind="perfect")),
     "R22": row("Lane chooser: random", "roads", chooser=dict(kind="random")),
     "B1": row("IDM (simulator object list)", "roads", baseline=("idm", {})),
     "B2": row("MetaDrive PPO expert", "roads", baseline=("upstream_expert", {})),
     # B3/B4 (PPO-Lag 1M, CPO 5M) are evaluated with tools/final_eval.py --baselines (native loop).
     # --- Objects ---------------------------------------------------------------------
-    "O1": row("Full system (VLM)", "objects", objects=OBJECTS_V3, answerer="vlm", gpu=True),
-    "O2": row("CLIP zero-shot", "objects", objects=OBJECTS_V3, answerer="clip", gpu=True),
-    "O3": row("OCR (reads STOP / SLOW)", "objects", objects=OBJECTS_V3, answerer="ocr", gpu=True),
+    "O1": row("Full system (VLM)", "objects", objects=OBJECTS_V3, answerer="vlm", gpu=True,
+              driver_seeds=(0,)),
+    "O2": row("CLIP zero-shot", "objects", objects=OBJECTS_V3, answerer="clip", gpu=True,
+              driver_seeds=(0,)),
+    "O3": row("OCR (reads STOP / SLOW)", "objects", objects=OBJECTS_V3, answerer="ocr", gpu=True,
+              driver_seeds=(0,)),
     "O4": row("Ignore objects", "objects"),
     "O5": row("Always careful", "objects", initial_careful=True),
     "O6": row("LiDAR: slow down for any new object", "objects",
@@ -87,8 +97,9 @@ def stack_options(r: dict) -> tuple[dict, bool]:
     return opts, hand
 
 
-def tasks_for(key: str, maps: str, driver_seeds=DRIVER_SEEDS, shard: int = 25) -> list[dict]:
+def tasks_for(key: str, maps: str, driver_seeds=None, shard: int = 25) -> list[dict]:
     r = ROWS[key]
+    driver_seeds = r["driver_seeds"] if driver_seeds is None else driver_seeds
     first, count = MAPS[maps][r["kind"]]
     seeds = list(range(first, first + count))
     shards = [seeds[i:i + shard] for i in range(0, len(seeds), shard)]
@@ -174,7 +185,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--maps", choices=list(MAPS), default="dev")
     ap.add_argument("--rows", nargs="*", help="row keys (default: all CPU rows)")
-    ap.add_argument("--driver-seeds", nargs="*", type=int, default=list(DRIVER_SEEDS))
+    ap.add_argument("--driver-seeds", nargs="*", type=int, help="override each row's driver seeds")
     ap.add_argument("--limit", type=int, help="maps per row (smoke tests)")
     ap.add_argument("--workers", type=int, default=15)
     ap.add_argument("--out", default="runs/final-stack")

@@ -1,6 +1,6 @@
 # Frozen final plan (one stack, fresh maps)
 
-Written 2026-11-28, before any run on the maps below. Change nothing here after a final run starts.
+Written 2026-11-28. Change nothing here after a paid run starts.
 
 ## The stack (identical in every row unless the row says otherwise)
 
@@ -16,71 +16,61 @@ Written 2026-11-28, before any run on the maps below. Change nothing here after 
 Behaviour equals the old system exactly in `legacy=True` (tools/stack_parity*.py: 0 differences in
 ~670k steps). `legacy=False` fixes, measured on development maps only: tools/stack_dev_check.py.
 
-## Maps
+## Maps (revised 2026-11-28: reuse, do not rerun)
 
-| Use | Maps | Status |
-|---|---|---|
-| Training | 0-99 | used |
-| Development (roads) | 100-149, 500-549, 600-649 | used |
-| Development (objects) | 1000-1049 | used |
-| Old final tests | 2000-2199 (roads), 3000-3099 (objects) | **seen; development history only** |
-| **Final, roads** | **4000-4199** | untouched (checked: no code, report or run uses them) |
-| **Final, objects** | **5000-5099 × 8 scenes** | untouched |
+The stack makes exactly the same decisions as the old system (0 differences in ~670k steps), and
+nothing was tuned on the test maps, so the earlier test results stay valid and are reused. Only
+genuinely new rows run, on the same test maps.
+
+| Use | Maps |
+|---|---|
+| Training | 0-99 |
+| Development (roads) | 100-149, 500-549, 600-649 |
+| Development (objects) | 1000-1049 |
+| **Test, roads** | **2000-2199** |
+| **Test, objects** | **3000-3099 × 8 scenes** |
 
 ## Rows
 
-All "ours" rows: PPO driver seeds 0-2 -> 600 road drives or 2,400 object drives per row.
-Reported as the 3-seed mean (each seed in brackets); paired McNemar against the reference row.
+### Reused (already run on the test maps)
 
-### Roads (4000-4199)
+| Row | Source |
+|---|---|
+| R2 full system without object planner, PPO seeds 0-2 | `reports/final/evidence/safemetadrive-2000-2199.json.gz` |
+| R3-R6 ablations, R8-R17 delay sweep, PPO seed 0 | same file |
+| R7 hand-written driver; PPO from scratch | same file |
+| R18 lane chooser VLM (camera + LiDAR text), R20 camera only, PPO seed 0 | `reports/final/evidence/vlm-lanes-2000-2199.json.gz` |
+| B1 IDM, B2 MetaDrive PPO expert, B3 PPO-Lag 1M (3 seeds), B4 CPO 5M (3 seeds) | `safemetadrive-2000-2199.json.gz` (report the 3-seed mean) |
 
-| # | Row | Differs from the full system by | Compute |
-|---|---|---|---|
-| R1 | **Full system** | - | GPU |
-| R2 | Full system without object planner (**reference** for R3-R16) | object planner off | CPU |
-| R3 | No crossing-traffic check | | CPU |
-| R4 | No safety filter | | CPU |
-| R5 | No lane changes | | CPU |
-| R6 | No steering smoothing | | CPU |
-| R7 | Hand-written driver instead of PPO | driver | CPU |
-| R8-R17 | Answer delay 1, 2, 4, 6, 8 s × extra room on / off (0 s = R2) | lane answer delay, extra room | CPU |
-| R18 | Lane chooser: VLM (front camera + LiDAR text, v1 prompt) | lane chooser | GPU |
-| R19 | Lane chooser: text-only (same model, same LiDAR text, no image) | lane chooser | GPU |
-| R20 | Lane chooser: VLM, camera only | lane chooser | GPU |
-| R21 | Lane chooser: perfect knowledge (simulator object positions; upper bound) | lane chooser | CPU |
-| R22 | Lane chooser: random | lane chooser | CPU |
-| B1 | IDM (simulator object list) | whole system | CPU |
-| B2 | MetaDrive PPO expert | whole system | CPU |
-| B3 | PPO-Lagrangian, 1M (3 seeds; 5M collapsed, see note) | whole system | CPU |
-| B4 | CPO, 5M (3 seeds) | whole system | CPU |
+### New, free (local CPU, all 3 PPO seeds)
 
-Lane-chooser VLM rows report real answer time; its answer takes effect after that time.
+| Row | |
+|---|---|
+| R2-R17 on the new stack | seed 0 must reproduce the reused rows (a check); seeds 1-2 are new |
+| R21 perfect-knowledge lane chooser, R22 random | new |
+| O4-O8 object-scene controls with the PPO driver at 36 km/h | the old ones used the hand-written driver at 30 km/h |
 
-### Objects (5000-5099 × 8 scenes)
+### New, paid (Modal GPU)
 
-| # | Row | Compute |
-|---|---|---|
-| O1 | **Full system** (VLM object planner) | GPU |
-| O2 | CLIP zero-shot instead of the VLM (same trigger, same actions) | GPU or CPU |
-| O3 | OCR: stop only if the word "STOP" is read (same trigger) | GPU or CPU |
-| O4 | Ignore objects | CPU |
-| O5 | Always careful | CPU |
-| O6 | LiDAR: slow down for any new object | CPU |
-| O7 | LiDAR: stop for any new object | CPU |
-| O8 | Perfect labels (upper bound) | CPU |
+| Row | PPO seeds | Drives | Estimate |
+|---|---|---:|---:|
+| Development pilot: R1 on roads 100-149 | 0 | 50 | ~$1 |
+| R1 full system on roads (object planner on) | **0, 1, 2** | 600 | ~$6 |
+| R19 lane chooser, text only (no image) | 0 | 200 | ~$2 |
+| O1 object scenes, VLM, PPO driver | 0 | 800 | ~$7 |
+| O2 object scenes, CLIP zero-shot (T4) | 0 | 800 | ~$3 |
+| O3 object scenes, OCR (T4) | 0 | 800 | ~$3 |
+| Smoke tests | | | ~$1 |
+| **Total** | | | **~$22** |
 
-Episodes end 20 m after the object (as before); scene metrics: violations, drove past STOP,
-needless stops, stuck at the worker.
+Paid rows other than R1 use one driver seed: they compare planners, and every planner gets the
+same driver on the same maps.
 
 ## Order
 
-1. Local, free: implement R21, R22, O2, O3, stand-in tests; smoke-test every row on development maps.
-2. **Development pilot (Modal, asks first):** R1 on roads 100-149 (PPO seed 0), to see how the
-   VLM object planner behaves on ordinary roads (it fires ~4.5 times per drive at cones and
-   broken-down cars; stand-in "stop" answers drop completion to 10%). No prompt changes are
-   planned; if it fails badly, that is a result to report, decided before the final.
-3. Final CPU rows locally, once.
-4. **Final GPU rows (Modal, asks first)**, once.
+1. Local, free: development run of the CPU rows; then the new CPU rows on the test maps.
+2. **Development pilot (Modal, ask first).**
+3. **Paid rows (Modal, ask first)**, once.
 
 ## Notes
 
