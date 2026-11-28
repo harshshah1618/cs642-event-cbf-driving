@@ -18,10 +18,15 @@ class StackObjectDriver:
     """Same interface the object planner expects (as UnifiedEscalatingDriver), on the stack."""
 
     def __init__(self, observation, *, skill_checkpoint=None, initial_careful=False,
-                 max_speed_kmh=30.0, **kwargs):
+                 max_speed_kmh=None, legacy=True, **kwargs):
+        # legacy=False: the same stack as every other experiment (36 km/h cap, fixed behaviour).
         tracker = "ppo" if skill_checkpoint else "analytic"
+        if max_speed_kmh is None:
+            max_speed_kmh = 30.0 if legacy else 36.0
         self.system = DrivingStack(observation, StackConfig.from_legacy(
-            tracker=tracker, skill_checkpoint=skill_checkpoint, max_speed_kmh=max_speed_kmh, **kwargs))
+            tracker=tracker, skill_checkpoint=skill_checkpoint, max_speed_kmh=max_speed_kmh,
+            legacy=legacy, **kwargs))
+        self.legacy = legacy
         self.hold = False
         self.careful = bool(initial_careful)
         self.planner = "rule"   # "external" while a left/right answer from the object planner holds
@@ -61,10 +66,11 @@ class StackObjectDriver:
         if delta:
             if not self.system.safety.admit(target, scene.gaps, scene.d.speed_mps):
                 return False
-            # PARITY(legacy): switches without restarting the front-speed estimate or the
-            # lane-decision cooldown. Fixed in a separate, measured change.
-            lanes.target = target
-            lanes.changes += 1
+            if self.legacy:  # switched without restarting the front-speed estimate or cooldown
+                lanes.target = target
+                lanes.changes += 1
+            else:
+                lanes._switch(target, self.system.perception.tick, self.system.perception)
         self.careful = bool(careful)
         return True
 

@@ -27,6 +27,11 @@ class StackConfig:
     driver: str = "ppo"                 # "ppo" or "hand-written"
     checkpoint: str | None = None       # PPO driver weights
     blend_steps: int = 6                # steering smoothing after a lane switch (0 = off)
+    # legacy=True reproduces UnifiedDrivingSystem exactly (parity checks only). legacy=False fixes:
+    #   * stop/careful from the object planner lower the safe speed, so the filter enforces them for
+    #     every driver (before: with the PPO driver they only reached the network's input);
+    #   * the filter acts last: steering smoothing happens before the road-edge guard.
+    legacy: bool = False
 
     @classmethod
     def from_legacy(cls, **kw) -> StackConfig:
@@ -44,7 +49,7 @@ class StackConfig:
                            delay_steps=kw.pop("decision_delay_steps", 0),
                            change_period=kw.pop("change_period", 10))
         tracker = kw.pop("tracker", "analytic")
-        cfg = cls(safety=safety, lanes=lanes,
+        cfg = cls(safety=safety, lanes=lanes, legacy=kw.pop("legacy", True),
                   driver="ppo" if tracker == "ppo" else "hand-written",
                   checkpoint=kw.pop("skill_checkpoint", None), blend_steps=kw.pop("blend_steps", 6))
         for unused in ("use_viability_reserve", "expected_delay_s"):
@@ -151,6 +156,12 @@ class DrivingStack:
         speed = safety.safe_speed(scene, target_lane=lanes.target, reserve_m=reserve,
                                   front_speed=p.front_speed, in_transition=in_transition,
                                   crossing_conflict=crossing)
+        max_speed = c.safety.max_speed_kmh / 3.6
+        if not c.legacy:  # planner speed constraints become part of the safe speed
+            if self.semantic_careful:
+                speed = min(speed, 0.7 * max_speed)
+            if self.semantic_stop:
+                speed = 0.0
         ceiling = speed_to_throttle(speed, d.speed_mps)
 
         # Steering smoothing window after a lane switch
@@ -160,7 +171,8 @@ class DrivingStack:
         self._prev_target = lanes.target
 
         # 4-5. Driver proposes, filter limits
-        max_speed = c.safety.max_speed_kmh / 3.6
+        if not c.legacy:
+            return self._act_fixed(d, offset, speed, ceiling)
         if isinstance(self.driver, PPODriver):
             # PARITY(legacy): target speed recovered from the ceiling; stop/careful only reach the
             # network's input, not the ceiling. Fixed in a separate, measured change.
@@ -190,4 +202,27 @@ class DrivingStack:
             self._blend_left -= 1
         self._prev_steer = steer
         p.tick += 1
+        return [float(steer), float(throttle)]
+
+    def _act_fixed(self, d, offset: float, speed: float, ceiling: float) -> list[float]:
+        """Driver proposes (including its own smoothing); the safety filter has the last word."""
+        c, safety = self.config, self.safety
+        if isinstance(self.driver, PPODriver):
+            # The network's speed input: the target implied by the ceiling, as in training.
+            target = max(0.0, d.speed_mps + (ceiling / 0.45 if ceiling >= 0 else ceiling / 0.75))
+            steer, throttle = self.driver.act(d, offset, target, self._prev_steer)
+        else:
+            steer = self.driver.steer(d, offset)
+            throttle = self.driver.throttle(d, speed)
+        if self._blend_left > 0 and c.blend_steps > 0:
+            w = 1.0 - (self._blend_left / float(c.blend_steps + 1))
+            steer = float(np.clip((1.0 - w) * self._blend_from + w * steer, -1.0, 1.0))
+            self._blend_left -= 1
+        if c.safety.enabled:
+            throttle = min(throttle, ceiling)
+        steer = float(np.clip(safety.guard_steer(d, steer), -1.0, 1.0))
+        if isinstance(self.driver, HandWrittenDriver):
+            self.driver.commit(steer)
+        self._prev_steer = steer
+        self.perception.tick += 1
         return [float(steer), float(throttle)]
