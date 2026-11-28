@@ -1,8 +1,15 @@
 \documentclass[10pt,twocolumn]{article}
 
 \usepackage[margin=0.72in,columnsep=0.26in]{geometry}
-\usepackage{fontspec}
-\setmainfont{texgyretermes}[Extension=.otf,UprightFont=*-regular,BoldFont=*-bold,ItalicFont=*-italic,BoldItalicFont=*-bolditalic]
+% Times-style font; works with pdfLaTeX (Overleaf default) and with XeLaTeX/LuaLaTeX.
+\usepackage{iftex}
+\ifPDFTeX
+  \usepackage[T1]{fontenc}
+  \usepackage{newtxtext}
+\else
+  \usepackage{fontspec}
+  \setmainfont{texgyretermes}[Extension=.otf,UprightFont=*-regular,BoldFont=*-bold,ItalicFont=*-italic,BoldItalicFont=*-bolditalic]
+\fi
 \usepackage{microtype}
 \usepackage{amsmath,amssymb}
 \usepackage{graphicx}
