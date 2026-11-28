@@ -88,7 +88,7 @@ class UnifiedConfig:
     blend_steps: int = 6       # 0 = hard switch ablation
 
     # Layer 3: Slow Router
-    router: str = "event_lidar"  # "event_lidar", "always_poll", "none"
+    router: str = "event_lidar"  # "event_lidar", "external" (e.g. VLM picks the lane), "always_poll", "none"
     decision_delay_steps: int = 0
     change_period: int = 10
 
@@ -122,6 +122,9 @@ class UnifiedDrivingSystem:
             change_period=config.change_period,
             crossing_guard=config.crossing_guard,
         )
+        # "external": the blocked-lane trigger raises a question for an outside slow planner
+        # (answered via self._core.deliver_decision) instead of the built-in gap rule choosing.
+        self._core.external_planner = config.router == "external"
 
         # Optional trained PPO tracker (Layer 2) loaded directly from SB3 zip in pure PyTorch
         self._ppo = None

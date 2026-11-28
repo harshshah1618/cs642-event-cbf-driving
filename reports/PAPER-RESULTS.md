@@ -28,38 +28,56 @@ Every number below evaluates **one canonical 3-layer, strictly observation-only 
 
 All methods see the same 259-float LiDAR + ego-state observation except IDM (privileged simulator object state). "Any-cost episodes" is the fraction of episodes with any safety cost.
 
-| Method | n | Finished | Zero-cost finished | Any-cost episodes | Mean cost [95% CI] | Mean steps | Paired vs Analytic (zero-cost) |
+| Method | n | Finished | Zero-cost finished | Any-cost episodes | Mean cost [95% CI] | Mean steps | Paired vs PPO seed 0 (zero-cost) |
 |---|---:|---:|---:|---:|---:|---:|---|
-| **Ours (Shielded PPO, seed0)** | 200 | **98.0% [95.0, 99.2]** | **98.0% [95.0, 99.2]** | **1.0% [0.3, 3.6]** | **0.010 [0.000, 0.025]** | 574 | 2 / 4, p=0.688 |
-| **Ours (Shielded PPO, seed1)** | 200 | **98.5% [95.7, 99.5]** | **98.0% [95.0, 99.2]** | **1.0% [0.3, 3.6]** | **0.040 [0.000, 0.120]** | 577 | 3 / 5, p=0.727 |
-| **Ours (Shielded PPO, seed2)** | 200 | 96.0% [92.3, 98.0] | 95.0% [91.0, 97.3] | 4.5% [2.4, 8.3] | 0.680 [0.025, 1.970] | 564 | 6 / 2, p=0.289 |
-| **Ours (From-Scratch PPO, 0 demos, seed0)** | 200 | 85.0% [79.4, 89.3] | 84.5% [78.8, 88.9] | 9.0% [5.8, 13.8] | 0.245 [0.075, 0.525] | 590 | 28 / 3, p=4.65e-06 |
-| **Ours (From-Scratch PPO, 0 demos, seed1)** | 200 | 91.5% [86.8, 94.6] | 90.0% [85.1, 93.4] | 3.0% [1.4, 6.4] | 0.090 [0.015, 0.190] | 594 | 20 / 6, p=0.00936 |
-| **Ours (From-Scratch PPO, 0 demos, seed2)** | 200 | 91.5% [86.8, 94.6] | 91.5% [86.8, 94.6] | 2.0% [0.8, 5.0] | 0.035 [0.005, 0.085] | 592 | 17 / 6, p=0.0347 |
-| **Ours (Analytic formula)** | 200 | **97.5% [94.3, 98.9]** | **97.0% [93.6, 98.6]** | 3.0% [1.4, 6.4] | 0.055 [0.010, 0.125] | 560 | *(Reference)* |
-| Ablation: no crossing guard | 200 | 95.5% [91.7, 97.6] | 91.5% [86.8, 94.6] | 8.5% [5.4, 13.2] | 1.910 [0.250, 4.920] | 525 | 14 / 3, p=0.0127 |
-| Ablation: no safety filter | 200 | 96.0% [92.3, 98.0] | 83.0% [77.2, 87.6] | 17.0% [12.4, 22.8] | 1.730 [1.030, 2.550] | 501 | 30 / 2, p=2.46e-07 |
-| Ablation: no replanning (Layer 3a off) | 200 | 54.0% [47.1, 60.8] | 53.5% [46.6, 60.3] | 3.5% [1.7, 7.0] | 0.050 [0.015, 0.095] | 739 | 88 / 1, p=2.91e-25 |
-| Ablation: no steering blending | 200 | 97.5% [94.3, 98.9] | 97.0% [93.6, 98.6] | 3.0% [1.4, 6.4] | 0.050 [0.010, 0.110] | 558 | 1 / 1, p=1 |
-| IDM *(privileged simulator objects)* | 200 | 85.0% [79.4, 89.3] | 79.5% [73.4, 84.5] | 20.5% [15.5, 26.6] | 0.990 [0.365, 1.860] | 429 | 37 / 2, p=2.84e-09 |
-| PPO-Lag (1M, best budget) seed0 | 200 | 49.0% [42.2, 55.9] | 38.5% [32.0, 45.4] | 61.5% [54.6, 68.0] | 2.140 [1.605, 2.760] | 424 | 119 / 2, p=5.55e-33 |
-| PPO-Lag (1M, best budget) seed1 | 200 | 60.5% [53.6, 67.0] | 50.5% [43.6, 57.4] | 49.5% [42.6, 56.4] | 1.655 [1.235, 2.115] | 477 | 97 / 4, p=3.36e-24 |
-| PPO-Lag (1M, best budget) seed2 | 200 | 48.5% [41.7, 55.4] | 35.0% [28.7, 41.8] | 65.0% [58.2, 71.3] | 2.220 [1.725, 2.770] | 387 | 126 / 2, p=4.85e-35 |
-| CPO (5M, OmniSafe defaults) seed0 | 200 | 31.0% [25.0, 37.7] | 25.0% [19.5, 31.4] | 31.0% [25.0, 37.7] | 22.415 [7.550, 40.615] | 710 | 147 / 3, p=7.88e-40 |
-| CPO (5M, OmniSafe defaults) seed1 | 200 | 53.5% [46.6, 60.3] | 43.5% [36.8, 50.4] | 45.0% [38.3, 51.9] | 14.530 [5.375, 26.395] | 506 | 111 / 4, p=3.45e-28 |
-| CPO (5M, OmniSafe defaults) seed2 | 200 | 17.5% [12.9, 23.4] | 16.0% [11.6, 21.7] | 48.5% [41.7, 55.4] | 7.515 [0.965, 18.615] | 574 | 167 / 5, p=4.07e-43 |
-| MetaDrive PPO-Expert *(unsafe RL ref)* | 200 | 55.0% [48.1, 61.7] | 46.5% [39.7, 53.4] | 45.0% [38.3, 51.9] | 187.370 [141.145, 235.465] | 609 | 102 / 1, p=2.05e-29 |
+| **Ours: filter + PPO driver, seed 0** *(reference)* | 200 | 99.5% [97.2, 99.9] | 98.5% [95.7, 99.5] | 1.5% [0.5, 4.3] | 0.025 [0.000, 0.060] | 572 | *(reference)* |
+| **Ours: filter + PPO driver, seed 1** | 200 | 99.0% [96.4, 99.7] | 98.5% [95.7, 99.5] | 1.0% [0.3, 3.6] | 0.015 [0.000, 0.040] | 577 | ours-only 2 / theirs-only 2, p=1 |
+| **Ours: filter + PPO driver, seed 2** | 200 | 95.5% [91.7, 97.6] | 94.5% [90.4, 96.9] | 1.5% [0.5, 4.3] | 0.030 [0.000, 0.075] | 589 | ours-only 10 / theirs-only 2, p=0.0386 |
+| Filter + hand-written (analytic) driver | 200 | 97.5% [94.3, 98.9] | 97.0% [93.6, 98.6] | 3.0% [1.4, 6.4] | 0.055 [0.010, 0.125] | 560 | ours-only 5 / theirs-only 2, p=0.453 |
+| Filter + PPO from scratch (0 demos), seed 0 | 200 | 85.0% [79.4, 89.3] | 84.5% [78.8, 88.9] | 9.0% [5.8, 13.8] | 0.245 [0.075, 0.525] | 590 | ours-only 30 / theirs-only 2, p=2.46e-07 |
+| Filter + PPO from scratch (0 demos), seed 1 | 200 | 91.5% [86.8, 94.6] | 90.0% [85.1, 93.4] | 3.0% [1.4, 6.4] | 0.090 [0.015, 0.190] | 594 | ours-only 19 / theirs-only 2, p=0.000221 |
+| Filter + PPO from scratch (0 demos), seed 2 | 200 | 91.5% [86.8, 94.6] | 91.5% [86.8, 94.6] | 2.0% [0.8, 5.0] | 0.035 [0.005, 0.085] | 592 | ours-only 16 / theirs-only 2, p=0.00131 |
+| Ablation (PPO s0): no crossing guard | 200 | 96.0% [92.3, 98.0] | 93.5% [89.2, 96.2] | 6.0% [3.5, 10.2] | 4.235 [0.690, 9.075] | 544 | ours-only 12 / theirs-only 2, p=0.0129 |
+| Ablation (PPO s0): no safety filter | 200 | 98.0% [95.0, 99.2] | 84.0% [78.3, 88.4] | 16.0% [11.6, 21.7] | 1.960 [1.170, 2.900] | 505 | ours-only 32 / theirs-only 3, p=4.18e-07 |
+| Ablation (PPO s0): no replanning | 200 | 55.5% [48.6, 62.2] | 55.0% [48.1, 61.7] | 1.5% [0.5, 4.3] | 0.040 [0.000, 0.100] | 756 | ours-only 87 / theirs-only 0, p=1.29e-26 |
+| Ablation (PPO s0): no steering blending | 200 | 99.0% [96.4, 99.7] | 98.5% [95.7, 99.5] | 1.5% [0.5, 4.3] | 0.045 [0.000, 0.120] | 574 | ours-only 1 / theirs-only 1, p=1 |
+| IDM *(privileged simulator objects)* | 200 | 85.0% [79.4, 89.3] | 79.5% [73.4, 84.5] | 20.5% [15.5, 26.6] | 0.990 [0.365, 1.860] | 429 | ours-only 40 / theirs-only 2, p=4.11e-10 |
+| PPO-Lag (1M, best budget) seed0 | 200 | 49.0% [42.2, 55.9] | 38.5% [32.0, 45.4] | 61.5% [54.6, 68.0] | 2.140 [1.605, 2.760] | 424 | ours-only 121 / theirs-only 1, p=4.63e-35 |
+| PPO-Lag (1M, best budget) seed1 | 200 | 60.5% [53.6, 67.0] | 50.5% [43.6, 57.4] | 49.5% [42.6, 56.4] | 1.655 [1.235, 2.115] | 477 | ours-only 96 / theirs-only 0, p=2.52e-29 |
+| PPO-Lag (1M, best budget) seed2 | 200 | 48.5% [41.7, 55.4] | 35.0% [28.7, 41.8] | 65.0% [58.2, 71.3] | 2.220 [1.725, 2.770] | 387 | ours-only 128 / theirs-only 1, p=3.82e-37 |
+| CPO (5M, OmniSafe defaults) seed0 | 200 | 31.0% [25.0, 37.7] | 25.0% [19.5, 31.4] | 31.0% [25.0, 37.7] | 22.415 [7.550, 40.615] | 710 | ours-only 148 / theirs-only 1, p=4.2e-43 |
+| CPO (5M, OmniSafe defaults) seed1 | 200 | 53.5% [46.6, 60.3] | 43.5% [36.8, 50.4] | 45.0% [38.3, 51.9] | 14.530 [5.375, 26.395] | 506 | ours-only 111 / theirs-only 1, p=4.35e-32 |
+| CPO (5M, OmniSafe defaults) seed2 | 200 | 17.5% [12.9, 23.4] | 16.0% [11.6, 21.7] | 48.5% [41.7, 55.4] | 7.515 [0.965, 18.615] | 574 | ours-only 166 / theirs-only 1, p=1.8e-48 |
+| MetaDrive PPO-Expert *(unsafe RL ref)* | 200 | 55.0% [48.1, 61.7] | 46.5% [39.7, 53.4] | 45.0% [38.3, 51.9] | 187.370 [141.145, 235.465] | 609 | ours-only 105 / theirs-only 1, p=2.64e-30 |
 
 *Note on RL baseline budgets: For each safe-RL baseline we report its stronger training configuration (1M study config for PPO-Lag; 5M OmniSafe defaults for CPO). The weaker configurations (1M CPO: 0.5–5.5%; 5M PPO-Lag under `cost_limit=1.0`: 2.0–6.0%) are preserved in `reports/final/evidence/safemetadrive-2000-2199.json.gz`.*
 
-**Key Takeaways:**
-- **Shielded PPO (BC + 300k PPO inside Layer 1):** 3-seed average **97.5% finished / 97.0% zero-cost / 2.2% any-cost**, matching Analytic (`p = 0.29–0.73`), with 2 of 3 seeds reaching **98.0–98.5% finished and 1.0% any-cost** (3× fewer safety violations than Analytic).
-- **Pure From-Scratch PPO (0 demos, CleanRL defaults, 1M steps):** Reaches **89.3% finished / 88.7% zero-cost / 4.7% any-cost** (up to **91.5% / 2.0% any-cost**) from random weights — beating privileged IDM (`79.5%` zero-cost, `20.5%` any-cost) and nearly doubling unshielded 5M CPO (`43.5%` best seed) and 1M PPO-Lag (`50.5%` best seed).
-- **Every active Layer 1 / 3a component matters:** Removing the safety filter raises any-cost episodes `3.0% → 17.0%` (`p = 2.5e-7`); removing the crossing guard raises them to `8.5%` (`p = 0.013`); removing Layer 3a replanning drops completion `97.5% → 54.0%` (`p = 2.9e-25`). Steering blending has no measurable effect (`p = 1`).
+**Key Takeaways** (PPO rows regenerated from the committed code and checkpoints on 2026-11-28; the earlier shielded-PPO numbers came from a slightly different code state and did not reproduce exactly):
+- **Filter + shielded PPO driver (BC warm-start + 500k PPO inside Layer 1):** 3-seed average **98.0% finished / 97.2% zero-cost / 1.3% any-cost**. It matches the hand-written driver (97.5% / 97.0% / 3.0%; paired `p = 0.45` against seed 0); seed 2 is somewhat weaker (`p = 0.04`).
+- **PPO from scratch (0 demos, 1M steps inside Layer 1):** 89.3% finished / 88.7% zero-cost / 4.7% any-cost; still well ahead of privileged IDM (79.5% zero-cost, 20.5% any-cost) and end-to-end safe RL (best seeds 50.5% PPO-Lag, 43.5% CPO).
+- **Ablations with the PPO driver:** no safety filter raises any-cost episodes 1.5% → 16.0% (`p = 4e-7`); no crossing guard 1.5% → 6.0% (zero-cost `p = 0.013`); no replanning drops completion to 55.5% (`p = 1e-26`); steering blending has no effect (`p = 1`).
+- **CPO sanity check:** on its own training maps 0–49, CPO 5M seed 1 finishes 52% (40% zero-cost), the same as on the test maps (53.5%), so its weak test result is not overfitting or an evaluation bug.
 
 ---
 
 ## Figure 1 & Table 2. Slow-Planner Delay vs. Turning-Room Reserve (Same 200 Maps)
+
+**PPO driver (seed 0), the paper's version:**
+
+![Delay vs reserve, PPO driver](final/delay-reserve-ppo.png)
+
+| Delay | Finished, reserve 6.5 m | Finished, no reserve | Paired (reserve-only / no-reserve-only), p |
+|---:|---:|---:|---|
+| 0 s | 99.5% | 99.5% | 0 / 0, p=1 |
+| 1 s | 98.5% | 98.5% | 2 / 2, p=1 |
+| 2 s | 99.0% | 95.0% | 9 / 1, p=0.021 |
+| 4 s | 98.0% | 90.0% | 20 / 4, p=0.0015 |
+| 6 s | 98.0% | 70.5% | 57 / 2, p=6.1e-15 |
+| 8 s | 96.0% | 68.5% | 57 / 2, p=6.1e-15 |
+
+**Reading (PPO driver):** identical up to 1 s; the reserve is significant from 2 s (`p = 0.021`) and separates 96.0–98.0% from 68.5–70.5% completion at 6–8 s (`p = 6e-15`).
+
+**Hand-written driver (same maps, earlier run), for comparison:**
 
 ![Delay vs reserve](final/delay-reserve.png)
 

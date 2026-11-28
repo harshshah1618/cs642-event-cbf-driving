@@ -28,6 +28,10 @@ from safemetadrive_fair_benchmark import _run_group  # noqa: E402
 from stats import bootstrap_mean, fmt_rate, mcnemar_exact  # noqa: E402
 
 PPO = "runs/safemetadrive/skills-1m-v1/skills-seed{}/ppo.zip"
+# 12-dim sensor-feature trackers trained inside Layer 1 (tools/safemetadrive_train_skills_v2.py);
+# download with: modal volume get cs642-safemetadrive skills-v2-shielded/... (see TEAMMATE_HANDOFF.md)
+SHIELDED = "runs/safemetadrive/skills-v2-shielded/skills-v2-seed{}/ppo.zip"
+SCRATCH = "runs/safemetadrive/skills-v2-scratch-1m/skills-v2-seed{}/ppo.zip"
 REFERENCE = "Ours (analytic tracker)"
 
 
@@ -50,6 +54,24 @@ def methods(baselines: dict[str, list[str]]) -> list[tuple[str, str, dict]]:
         for reserve in (6.5, 0.0):
             rows.append((f"Delay {delay_s}s, reserve {reserve:g} m", "unified_system",
                          {**ours, "decision_delay_steps": 10 * delay_s, "option_reserve_m": reserve}))
+    # Learned Layer 2 drivers, regenerated from the committed code (2026-11-28)
+    shielded = [dict(tracker="ppo", skill_checkpoint=SHIELDED.format(i)) for i in range(3)]
+    rows += [(f"Ours (shielded PPO v2 seed{i})", "unified_system", shielded[i]) for i in range(3)]
+    rows += [(f"Ours (from-scratch PPO 1M seed{i})", "unified_system",
+              dict(tracker="ppo", skill_checkpoint=SCRATCH.format(i))) for i in range(3)]
+    # One-switch ablations with the shielded PPO driver (seed 0)
+    rows += [
+        ("PPO driver ablation: no crossing guard", "unified_system", {**shielded[0], "crossing_guard": False}),
+        ("PPO driver ablation: no safety filter", "unified_system", {**shielded[0], "use_safety_filter": False}),
+        ("PPO driver ablation: no replanning", "unified_system",
+         {**shielded[0], "router": "none", "option_reserve_m": 0.0}),
+        ("PPO driver ablation: no blending", "unified_system", {**shielded[0], "blend_steps": 0}),
+    ]
+    # Delay sweep with the shielded PPO driver (seed 0) in place of the analytic one
+    for delay_s in (1, 2, 4, 6, 8):
+        for reserve in (6.5, 0.0):
+            rows.append((f"PPO driver: delay {delay_s}s, reserve {reserve:g} m", "unified_system",
+                         {**shielded[0], "decision_delay_steps": 10 * delay_s, "option_reserve_m": reserve}))
     for label, ckpts in baselines.items():
         for i, ckpt in enumerate(ckpts):
             rows.append((f"{label} seed{i}", "native_learned",

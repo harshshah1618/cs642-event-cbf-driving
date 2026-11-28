@@ -296,8 +296,32 @@ class LidarOptionReserveDriver:
         self.pending_ready_tick: int = -1
         self.reserve_active_steps: int = 0
 
+        # External slow planner (e.g. a VLM): when set, a blocked lane raises a decision
+        # request instead of the built-in gap rule choosing the lane. The caller answers
+        # with deliver_decision(); until then the request counts as pending (reserve on).
+        self.external_planner: bool = False
+        self.decision_request: dict | None = None
+        self.awaiting_decision: bool = False
+
     def on_observation(self, observation: np.ndarray) -> None:
         self.observation = np.asarray(observation, dtype=np.float32)
+
+    def deliver_decision(self, delta: int) -> None:
+        """Answer the open decision request: -1 left, +1 right, 0 stay.
+
+        A lane change goes through the same fresh admission gate as the built-in planner
+        on the next step; "stay" starts the normal re-ask cooldown.
+        """
+        req = self.decision_request
+        self.awaiting_decision = False
+        self.decision_request = None
+        if req is None:
+            return
+        if delta:
+            self.pending_target = req["lane"] + int(delta)
+            self.pending_ready_tick = self.tick
+        else:
+            self.last_change_tick = self.tick
 
     def _lane_centers_from_left(self, d: DecodedObs) -> list[float]:
         lw = d.road_width / d.n_lanes
@@ -399,6 +423,8 @@ class LidarOptionReserveDriver:
         if self.target_lane_idx is None or self.prev_n_lanes != d.n_lanes:
             self.target_lane_idx = cur_idx
             self.pending_target = None
+            self.decision_request = None  # lane indices changed; an open question is stale
+            self.awaiting_decision = False
             self.prev_n_lanes = d.n_lanes
         else:
             self.target_lane_idx = max(0, min(d.n_lanes - 1, self.target_lane_idx))
@@ -439,6 +465,7 @@ class LidarOptionReserveDriver:
             self.allow_lane_change
             and settled
             and self.pending_target is None
+            and not self.awaiting_decision
             and (self.tick - self.last_change_tick) >= (5 if self.stuck_steps >= 15 else self.change_period)
             and obstacle_ahead
         ):
@@ -460,7 +487,14 @@ class LidarOptionReserveDriver:
                 if cand_front + bonus > best_score + gain_req:
                     best = cand
                     best_score = cand_front + bonus
-            if best != self.target_lane_idx:
+            if self.external_planner:
+                if candidates:
+                    self.decision_request = dict(
+                        tick=self.tick, lane=self.target_lane_idx, n_lanes=d.n_lanes,
+                        rule_choice=best - self.target_lane_idx, front_gap=float(cur_front),
+                        stuck=self.stuck_steps >= 10)
+                    self.awaiting_decision = True
+            elif best != self.target_lane_idx:
                 if self.decision_delay_steps <= 0:
                     self.target_lane_idx = best
                     self.changes += 1
@@ -481,7 +515,7 @@ class LidarOptionReserveDriver:
             and has_adjacent_lane
             and not in_transition
             and self.option_reserve_m > 0.0
-            and (self.pending_target is not None or (cur_front < 24.0 and self.est_front_speed < 3.0))
+            and (self.pending_target is not None or self.awaiting_decision or (cur_front < 24.0 and self.est_front_speed < 3.0))
         ):
             reserve_m = self.option_reserve_m
             self.reserve_active_steps += 1
