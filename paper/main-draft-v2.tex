@@ -1,0 +1,265 @@
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[margin=0.72in,columnsep=0.26in]{geometry}
+\usepackage{times}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[hidelinks]{hyperref}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{caption}
+
+\captionsetup{font=small,labelfont=bf}
+\setlist[itemize]{leftmargin=1.15em,itemsep=0.15em,topsep=0.25em,parsep=0pt}
+\titleformat{\section}{\large\bfseries}{\thesection.}{0.45em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.45em}{}
+\titlespacing*{\section}{0pt}{0.85em}{0.3em}
+\titlespacing*{\subsection}{0pt}{0.55em}{0.2em}
+
+% Numbers still being computed. Search for \pend before submitting.
+\newcommand{\pend}[1]{\textcolor{red}{[#1]}}
+
+\title{\vspace{-1.2em}\Large\bfseries Keeping a Car Safe While a Vision-Language Model Thinks}
+
+\author{
+  Akash Ravi \qquad Harsh Shah \qquad Ved Chadderwala \\
+  \small CS 642: Robotics + Machine Learning \quad Course Project Report
+}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+A vision-language model (VLM) can read a construction worker's \textsc{stop} sign or decide which lane to take around a blockage, but it needs a second or more to answer, while a car must brake and steer ten times per second. We study how to put such a slow model in charge of a fast car without the car becoming unsafe while it waits. Our system has three parts. A \emph{safety filter} runs every 0.1\,s on LiDAR and speed alone: it caps speed to the free distance ahead, keeps the car off the road edge, yields to crossing traffic, and, while a decision is pending, stops the car 6.5\,m further back so that it can still steer around the obstacle when the answer arrives. A \emph{driver} trained with PPO inside the filter follows the chosen lane. A \emph{planner}, Qwen3-VL-8B, is asked only when something needs a decision: which lane to take when the lane ahead is blocked, and what to do about an unusual object. On 200 unseen SafeMetaDrive maps the filter and PPO driver finish 98.0\% of routes, touching an object in only 1.3\% of episodes, ahead of IDM with privileged object positions (79.5\%), PPO-Lagrangian (at most 50.5\%) and CPO (at most 43.5\%). When the planner's answer takes 6--8\,s, keeping the extra room raises completion from 68.5--70.5\% to 96--98\%. With the VLM choosing lanes from camera images, \pend{[lane result]}. In scenes with a flagger holding a \textsc{stop} sign, the VLM cuts violations from 13--14\% to 2.9\% without stopping needlessly for roadside billboards or pedestrians.
+\end{abstract}
+
+% ==============================================================================
+\section{Introduction}
+% ==============================================================================
+
+Driving needs fast and slow decisions. Braking for a stopped car and staying in lane must happen many times per second. Reading a hand-held \textsc{stop} sign, or judging which way around a closed lane is best, is the kind of question a vision-language model answers well, but it takes one to several seconds~\citep{tian2024drivevlm,mei2024leapad,qian2024fasionad}.
+
+Connecting the two naively fails in three ways. If the car waits for the model before braking, it crashes during the wait. If a fast brake keeps it safe but nothing changes the plan, it stops behind a blocked lane and stays there~\citep{trautman2010freezing}. And if a plan does arrive late, the car may already have crept up so close to the obstacle that it cannot turn out of the lane: the answer is right but unusable.
+
+We address all three with one system (Figure~\ref{fig:arch}). The \textbf{safety filter} keeps the car safe and, while a decision is pending, keeps it far enough back to act on that decision. The \textbf{driver} is a small PPO policy trained inside the filter. The \textbf{planner} is a VLM that is woken only when needed. Everything runs from the car's own sensors: a 259-number LiDAR and speed vector, plus camera images when the VLM is asked. No component reads the simulator's list of objects.
+
+Our results, all on maps never used during development:
+\begin{itemize}
+  \item The filter and a PPO driver drive more safely than privileged IDM and than safe-RL methods trained end to end (Section~\ref{sec:q1}). Each part of the filter matters.
+  \item Keeping 6.5\,m of extra room while a decision is pending makes no difference for answers within 1\,s, and is the difference between about 70\% and 96--98\% completion at 6--8\,s (Section~\ref{sec:q2}).
+  \item The VLM can do both slow jobs. As the lane planner it \pend{[lane result]} (Section~\ref{sec:q3}); for unusual objects it obeys \textsc{stop} signs that LiDAR cannot read, without freezing at harmless ones (Section~\ref{sec:q4}).
+\end{itemize}
+
+% ==============================================================================
+\section{Related Work}
+% ==============================================================================
+
+\textbf{Fast and slow driving with VLMs.} DriveVLM-Dual~\citep{tian2024drivevlm} runs a VLM alongside a conventional planner; LeapAD~\citep{mei2024leapad} and DiLu~\citep{wen2024dilu} pair a slow reasoning model with fast heuristics or memory; FASIONAD~\citep{qian2024fasionad,qian2025fasionadpp} and AdaDrive~\citep{zhang2025adadrive} decide when to call the slow model. We share the two-speed structure and focus on what the fast side must do while the slow side is thinking.
+
+\textbf{Safety filters and delay.} Control barrier functions keep a system inside a safe set at control rate~\citep{ames2019cbf}. Periotto et~al.~\citep{periotto2024mpccbf} enlarge safety margins when state feedback is delayed. In our case the sensors are fresh; only the choice of manoeuvre is late, so the extra margin preserves room to turn rather than compensating for stale measurements. Event-triggered replanning~\citep{suganda2026certreplan} and the freezing-robot problem~\citep{trautman2010freezing} motivate waking the planner only when needed.
+
+\textbf{Safe RL and anomaly detection.} PPO-Lagrangian~\citep{ray2019benchmarking} and CPO~\citep{achiam2017cpo}, as implemented in OmniSafe~\citep{ji2024omnisafe}, learn driving policies end to end under a cost limit on SafeMetaDrive~\citep{li2022metadrive}; we compare against them with the same observations. To decide when to ask the VLM about an unusual object we use PatchCore~\citep{roth2022patchcore} on DINOv2 features~\citep{oquab2024dinov2}.
+
+% ==============================================================================
+\section{Why a Late Answer Can Be Useless}
+% ==============================================================================
+
+The car is controlled every $\Delta t = 0.1$\,s. The planner chooses among \emph{stay}, \emph{left}, \emph{right} (and, for unusual objects, \emph{careful} or \emph{stop}); its answer arrives $\tau$ seconds after it is asked. Meanwhile the filter keeps braking and steering on fresh sensor data, but the car keeps its old lane.
+
+Suppose a stopped obstacle blocks the lane. A standard filter lets the car roll up to a small clearance $c_0 = 3.2$\,m behind it. To move sideways by $\Delta y \approx 2.6$\,m (half a lane plus the car's width) without clipping the obstacle's corner, a car with minimum turning radius $R_{\min}$ needs roughly
+\begin{equation}
+  d_{\text{turn}} \approx \sqrt{2 R_{\min} \Delta y}
+\end{equation}
+of free distance ahead. For a passenger car ($R_{\min} \approx 3.9$\,m) this is 4.5\,m for the sharpest possible turn and more for a smooth one. If the answer arrives within a second or two, the car is still far back and $c_0$ never matters. If it takes 4--8\,s, the car has already stopped at $c_0 < d_{\text{turn}}$, and the lane change, although correct and safe, cannot be carried out. Holding the car an extra $r = 6.5$\,m back while a decision is pending keeps $c_0 + r > d_{\text{turn}}$.
+
+% ==============================================================================
+\section{Method}
+% ==============================================================================
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig1_architecture.png}
+  \caption{The system. The driver proposes steering and throttle every 0.1\,s; the safety filter limits them; the planner (a VLM) is asked only when the lane ahead is blocked or something unusual appears, and its answer arrives after its real inference time.}
+  \label{fig:arch}
+\end{figure}
+
+\subsection{Seeing the road from LiDAR}
+The observation gives the distances to the left and right road edges, heading error, speed, yaw rate, the next route checkpoint and the next two bends, plus 240 LiDAR ranges. From the edge distances we infer the number of lanes (road width divided by 3.5\,m) and their centres. Each LiDAR hit is rotated into road coordinates, assigned to a lane, and gives, per lane, the free distance ahead and behind the car.
+
+\subsection{Safety filter}
+The filter runs every step and limits whatever the driver proposes.
+\begin{itemize}
+  \item \textbf{Speed cap.} The car may only drive as fast as lets it stop, with 1.15\,s reaction time and 4.2\,m/s$^2$ braking, before reaching a clearance of $c_0 = 3.2$\,m behind the nearest object in its lane (closing speed estimated from successive LiDAR distances), and no faster than $\sqrt{2\,\text{m/s}^2 \cdot R}$ in a bend of radius $R$.
+  \item \textbf{Extra room while waiting.} While a planner answer is pending, or a slow object is within 24\,m, the clearance becomes $c_0 + 6.5$\,m. It drops back as soon as a lane change starts, so the car can use that room to steer out.
+  \item \textbf{Road edge.} Within 1.65\,m of a road edge, steering is forced back towards the road.
+  \item \textbf{Fresh check of late answers.} A lane change is carried out only if, at the moment it arrives, the target lane has enough free distance ahead and behind (at least 9.5\,m, more at speed). A late answer that has become unsafe is dropped.
+  \item \textbf{Crossing traffic.} Lane-based checks miss cars entering from the side at intersections and roundabouts. The filter groups nearby LiDAR hits into objects, tracks them over the last 8 steps (compensating for the car's own motion), estimates their velocity by least squares, and yields if any moving object is predicted to enter the car's path within 3\,s.
+  \item \textbf{Planner leases.} A \emph{stop} answer brakes the car to a standstill; \emph{careful} caps speed at 70\% of normal.
+\end{itemize}
+
+\subsection{Driver}
+The driver maps 12 numbers computed from the observation (lookahead angle to the target lane, speed, the filter's speed limit, lateral offset, heading error, the curvature of the next two bends, both edge distances, the next checkpoint and the previous steering command) to steering and throttle. It is a $64\times64$ MLP trained with PPO~\citep{schulman2017ppo} on training maps 0--99 \emph{with the filter active}, so it never has to learn emergency braking or edge recovery by crashing. It is warm-started from 30{,}000 steps of a hand-written PD lane tracker and then trained for 500k PPO steps; the reward is route progress minus penalties for jerky steering, safety cost and leaving the road, plus an arrival bonus. We also report the hand-written tracker itself and PPO trained from random weights with no demonstrations.
+
+\subsection{Planner}
+The planner is \texttt{Qwen3-VL-8B-Instruct}~\citep{bai2025qwen} with frozen weights. It is asked two kinds of question.
+\begin{itemize}
+  \item \textbf{Which lane?} Asked when the lane ahead is close or the car is stuck and a neighbouring lane exists. The model sees the front camera image, the car's lane position and speed, and the LiDAR free distance ahead of and behind the car in each neighbouring lane, written as one line of text. It describes each lane in a sentence or two and then answers \emph{stay}, \emph{left} or \emph{right}; an unreadable answer counts as \emph{stay}. Each answer takes about 2\,s. We chose this form on 203 decision points from the development maps: when asked for a single letter, the model ignored the scene and answered according to the wording of the question (always \emph{stay} with neutral wording, nearly always \emph{change} when told to keep making progress), and with the camera alone, even with reasoning, it agreed with a simple LiDAR rule only 31\% of the time. As a cheap reference we also run that rule: pick the neighbouring lane with the most free distance.
+  \item \textbf{What about this object?} Asked when PatchCore~\citep{roth2022patchcore} flags an unusual image region or LiDAR finds a new stationary object 10--40\,m ahead, and asked again at 20\,m where signs are legible. The model answers \emph{continue}, \emph{careful}, \emph{stop}, \emph{left} or \emph{right}. While stopped, it is asked whether the car may move on, and the car is released only after two consecutive confident answers ($P(\text{proceed}) \ge 0.47$).
+\end{itemize}
+In both cases the answer takes effect only after the model's measured inference time, in simulated time: the car keeps driving under the filter while the model thinks.
+
+% ==============================================================================
+\section{Experimental Setup}
+% ==============================================================================
+
+All thresholds, prompts and checkpoints were chosen on development maps; each final test was run once on maps not used before (Table~\ref{tab:splits}). Rates come with Wilson 95\% intervals, mean costs with bootstrap 95\% intervals, and comparisons between two methods on the same maps with an exact McNemar test.
+
+\begin{table}[t]
+\centering
+\caption{Map splits.}
+\label{tab:splits}
+\footnotesize
+\begin{tabular}{@{}lll@{}}
+\toprule
+Benchmark & Maps & Role \\
+\midrule
+SafeMetaDrive & 0--99 & Training \\
+SafeMetaDrive & 100--149, 500--549, 600--649 & Development \\
+Unusual-object scenes & 1000--1049 (\(\times\)8 scenes) & Development \\
+\midrule
+\textbf{SafeMetaDrive} & \textbf{2000--2199} & \textbf{Final test} \\
+\textbf{Unusual-object scenes} & \textbf{3000--3099 (\(\times\)8 scenes)} & \textbf{Final test} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{SafeMetaDrive}~\citep{li2022metadrive}: three-block procedural maps with traffic, broken-down cars, cones and barriers (\texttt{accident\_prob}=0.8). Every contact with an object costs 1 per step. A route counts as \emph{finished} if the car reaches the destination, and \emph{zero-cost finished} if it does so without any contact. Baselines: MetaDrive's IDM, which reads the simulator's object positions; PPO-Lagrangian and CPO from OmniSafe, three seeds each, checkpoints chosen on development maps, observing the same 259 numbers as our system.
+
+\textbf{Unusual-object scenes}: SafeMetaDrive maps with one added object: a flagger whose sign shows \textsc{stop} and later \textsc{slow}, a road closure on a wet road, a pedestrian in the lane, a lane-closed sign, a roadside billboard, a pedestrian on the shoulder, rain on a clear road, or nothing. The last four should not stop the car.
+
+% ==============================================================================
+\section{Results}
+% ==============================================================================
+
+\subsection{Is the car safe without privileged information?}
+\label{sec:q1}
+
+\begin{table*}[t]
+\centering
+\caption{SafeMetaDrive, 200 unseen maps (2000--2199). The planner here is the lane rule; Table~\ref{tab:lanes} replaces it with the VLM. Brackets: 95\% intervals. Paired: maps where only our system (left) or only the other method (right) had a zero-cost finish, with McNemar $p$, against PPO driver seed 0.}
+\label{tab:smd}
+\scriptsize
+\begin{tabular}{@{}lrrrrl@{}}
+\toprule
+Method & Finished & Zero-cost finished & Any cost & Mean cost & Paired \\
+\midrule
+\textbf{Filter + PPO driver, seed 0} & \textbf{99.5\%} [97.2, 99.9] & \textbf{98.5\%} [95.7, 99.5] & \textbf{1.5\%} [0.5, 4.3] & 0.025 & --- \\
+\textbf{Filter + PPO driver, seed 1} & 99.0\% [96.4, 99.7] & 98.5\% [95.7, 99.5] & 1.0\% [0.3, 3.6] & 0.015 & 2 / 2, $p = 1$ \\
+\textbf{Filter + PPO driver, seed 2} & 95.5\% [91.7, 97.6] & 94.5\% [90.4, 96.9] & 1.5\% [0.5, 4.3] & 0.030 & 10 / 2, $p = 0.04$ \\
+Filter + hand-written driver & 97.5\% [94.3, 98.9] & 97.0\% [93.6, 98.6] & 3.0\% [1.4, 6.4] & 0.055 & 5 / 2, $p = 0.45$ \\
+Filter + PPO from scratch (no demos, mean of 3 seeds) & 89.3\% & 88.7\% & 4.7\% & 0.123 & each seed $p \le 0.002$ \\
+\midrule
+\multicolumn{6}{@{}l}{\emph{Remove one part (PPO driver seed 0)}} \\
+\quad no crossing-traffic check & 96.0\% [92.3, 98.0] & 93.5\% [89.2, 96.2] & 6.0\% [3.5, 10.2] & 4.235 & 12 / 2, $p = 0.013$ \\
+\quad no safety filter & 98.0\% [95.0, 99.2] & 84.0\% [78.3, 88.4] & 16.0\% [11.6, 21.7] & 1.960 & 32 / 3, $p = 4 \times 10^{-7}$ \\
+\quad no planner (never change lane) & 55.5\% [48.6, 62.2] & 55.0\% [48.1, 61.7] & 1.5\% [0.5, 4.3] & 0.040 & 87 / 0, $p = 10^{-26}$ \\
+\midrule
+IDM (privileged object positions) & 85.0\% [79.4, 89.3] & 79.5\% [73.4, 84.5] & 20.5\% [15.5, 26.6] & 0.990 & 40 / 2, $p = 4 \times 10^{-10}$ \\
+PPO-Lagrangian, best of 3 seeds & 60.5\% [53.6, 67.0] & 50.5\% [43.6, 57.4] & 49.5\% [42.6, 56.4] & 1.655 & 96 / 0, $p = 3 \times 10^{-29}$ \\
+CPO, best of 3 seeds & 53.5\% [46.6, 60.3] & 43.5\% [36.8, 50.4] & 45.0\% [38.3, 51.9] & 14.53 & 111 / 1, $p = 4 \times 10^{-32}$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Table~\ref{tab:smd} shows the main result. With the PPO driver, the car finishes 98.0\% of routes on average over three training seeds and touches an object in only 1.3\% of episodes. The PPO driver is as good as the hand-written tracker (97.5\% finished, 3.0\% with contact; the difference is not significant), and even PPO trained from random weights with no demonstrations finishes 89.3\% of routes. The privileged IDM finishes 85.0\% but touches an object in 20.5\% of episodes, and the safe-RL methods trained end to end never exceed 60.5\% finished. These baselines learn braking, steering and lane choice all at once from the same observations; separating safety into a filter and learning only the lane-following part is what makes the difference.
+
+Removing one part at a time shows what each contributes. Without the safety filter, the PPO driver still finishes most routes but touches objects in 16.0\% of episodes instead of 1.5\% ($p = 4 \times 10^{-7}$): the driver relies on the filter it was trained with. Without the crossing-traffic check, contacts rise to 6.0\% ($p = 0.02$), mostly side impacts at roundabout entries. Without the planner the car never changes lane, stays perfectly safe, and finishes only 55.5\% of routes because it waits behind blockages until time runs out. Smoothing the steering across lane changes made no difference ($p = 1$).
+
+\subsection{When does the extra room matter?}
+\label{sec:q2}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig3_delay_reserve.png}
+  \caption{Routes finished on the 200 test maps as the planner's answer is delayed, with and without 6.5\,m of extra room while waiting. PPO driver, seed 0. Shaded: 95\% intervals.}
+  \label{fig:delay}
+\end{figure}
+
+We delay the lane planner's answer by 0--8\,s and compare the filter with and without the extra room (Figure~\ref{fig:delay}). Up to 1\,s the two are identical: the answer arrives while the car is still far from the obstacle. From 2\,s the difference is significant (99.0\% vs.\ 95.0\%, $p = 0.02$), at 4\,s it grows (98.0\% vs.\ 90.0\%, $p = 0.002$), and at 6--8\,s the car without extra room stalls behind about a third of blockages: 68.5--70.5\% finished against 96.0--98.0\% ($p < 10^{-14}$). The hand-written driver shows the same pattern (67.0--67.5\% vs.\ 95.0--96.5\% at 6--8\,s). The curve matches the geometry of Section~3: extra room only helps once the answer is slow enough for the car to reach the obstacle first.
+
+\subsection{Can the VLM choose the lane?}
+\label{sec:q3}
+
+\begin{table}[t]
+\centering
+\caption{The same system on the 200 test maps with the lane chosen by the VLM from camera images instead of by the LiDAR rule. Same environment and PPO driver; answers take effect after the measured inference time. \pend{}}
+\label{tab:lanes}
+\footnotesize
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Lane planner & Finished & Zero-cost finished \\
+\midrule
+LiDAR rule & \pend{} & \pend{} \\
+Qwen3-VL-8B & \pend{} & \pend{} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\pend{[Lane-planner result, number of questions per drive, median latency, how often the VLM's lane changes passed the filter's check, and how often it agreed with the rule.]}
+
+\subsection{Can the VLM handle what LiDAR cannot read?}
+\label{sec:q4}
+
+\begin{table*}[t]
+\centering
+\caption{Unusual-object scenes, 100 unseen maps $\times$ 8 scenes (800 episodes per row). All rows share the safety filter and driver and differ only in how unusual objects are handled. \emph{Violation}: any collision, or driving past the flagger while it shows \textsc{stop}. \emph{Needless stop}: stopped more than 3\,s near an object that does not require it. Paired: McNemar test on violations against the VLM row.}
+\label{tab:irregular}
+\footnotesize
+\begin{tabular}{@{}lrrrrl@{}}
+\toprule
+Handling of unusual objects & Violations & Passed \textsc{stop} & Needless stops & Stuck at flagger & Paired \\
+\midrule
+\textbf{Qwen3-VL-8B} & \textbf{2.9\%} [1.9, 4.3] & 18/100 & 1.4\% [0.8, 2.4] & 13/100 & --- \\
+Ignore them & 14.1\% [11.9, 16.7] & 99/100 & 0.9\% [0.4, 1.8] & 0/100 & $p = 4 \times 10^{-24}$ \\
+Always drive carefully & 12.8\% [10.6, 15.2] & 98/100 & 1.0\% [0.5, 2.0] & 0/100 & $p = 5 \times 10^{-21}$ \\
+Slow down for any new LiDAR object & 12.9\% [10.7, 15.4] & 98/100 & 0.8\% [0.3, 1.6] & 0/100 & $p = 3 \times 10^{-21}$ \\
+Stop for any new LiDAR object & 0.2\% [0.1, 0.9] & 0/100 & 35.1\% [31.9, 38.5] & 100/100 & $p = 6 \times 10^{-6}$ \\
+Ground-truth label (upper bound) & 0.8\% [0.3, 1.6] & 0/100 & 0.9\% [0.4, 1.8] & 0/100 & $p = 9 \times 10^{-4}$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+LiDAR sees a flagger as a person at the roadside, the same as a harmless pedestrian. Every handling that keeps moving therefore drives past the \textsc{stop} sign 98--99 times out of 100 (Table~\ref{tab:irregular}). The only LiDAR-based handling that obeys it stops for every new object, which means needless stops in 35\% of episodes and never getting past the flagger. With the VLM, the car obeys the sign on 82 of 100 maps, waits a median 17\,s, and continues once the sign turns to \textsc{slow} on 69 of them, while stopping needlessly no more often than the LiDAR-only handlings (1.4\% vs.\ 0.8--1.0\%). Overall violations fall from 12.8--14.1\% to 2.9\%. The gap to the ground-truth upper bound (0.8\%) comes from 18 maps where the VLM misread \textsc{stop} as \emph{careful} and 13 where it never accepted that the car could go. A larger model does not help: on development frames, Qwen3-VL-32B and 30B-A3B read \textsc{stop} correctly at 15--25\,m less often than the 8B model (61\% and 33\% vs.\ 82\%). These runs used the hand-written driver; the filter and planner are identical.
+
+% ==============================================================================
+\section{Limitations}
+% ==============================================================================
+
+\begin{itemize}
+  \item \textbf{Simulation only.} All images are MetaDrive renders with synthetic signs and weather; we did not test on real camera footage.
+  \item \textbf{The VLM still makes mistakes.} It passes the flagger's \textsc{stop} sign on 18/100 maps and gets stuck on 13/100; its release threshold sits in a narrow band and would need recalibrating for another model.
+  \item \textbf{Remaining failures.} About 1--2\% of maps still end with the car leaving the road at tight roundabout entries.
+  \item \textbf{Seeds.} Learned drivers vary between training seeds (Table~\ref{tab:smd}); we report all three.
+\end{itemize}
+
+% ==============================================================================
+\section{Conclusion}
+% ==============================================================================
+
+A slow vision-language model can be put in charge of a fast car if a fast filter keeps the car safe and keeps it far enough back to act on the model's answer when it finally arrives. With that filter, a small PPO driver outperforms privileged IDM and end-to-end safe RL on unseen maps; the extra room turns a 69--70\% completion rate into 96--98\% when answers take 6--8\,s; and the VLM, asked only when needed, \pend{[lane result]} and obeys signs that LiDAR alone cannot read.
+
+\appendix
+\section{Additional Results}
+\pend{[highway-env transfer (Table 4 of PAPER-RESULTS), the 13 real-world replays, steering blending (no effect), MetaDrive PPO-Expert, and the analytic-driver versions of the ablations and delay sweep.]}
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}

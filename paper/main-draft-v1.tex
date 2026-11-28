@@ -1,0 +1,424 @@
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[margin=0.72in,columnsep=0.26in]{geometry}
+\usepackage{times}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[hidelinks]{hyperref}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{caption}
+
+\captionsetup{font=small,labelfont=bf}
+\setlist[itemize]{leftmargin=1.15em,itemsep=0.15em,topsep=0.25em,parsep=0pt}
+\titleformat{\section}{\large\bfseries}{\thesection.}{0.45em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.45em}{}
+\titlespacing*{\section}{0pt}{0.85em}{0.3em}
+\titlespacing*{\subsection}{0pt}{0.55em}{0.2em}
+
+\title{\vspace{-1.2em}\Large\bfseries Safe Fast Control While a Slow Language Model Thinks:\\
+Shielded RL, Event-Triggered Routing, and a Turning-Room Reserve}
+
+\author{
+  Akash Ravi \qquad Harsh Shah \qquad Ved Chadderwala \\
+  \small CS 642: Robotics + Machine Learning \quad Course Project Report
+}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+Vision-language models (VLMs) can read road signs and hand signals that LiDAR cannot interpret, yet a single VLM query often takes one to several seconds. A car must still steer and brake many times per second during that wait. We present a three-layer driving architecture that runs strictly from raw 259-dimensional LiDAR and ego-state observations (plus camera frames when a VLM is queried), with no access to ground-truth object lists. Layer~1 runs at 10\,Hz and enforces a stopping-distance speed cap, a road-edge steering guard, a LiDAR crossing-traffic guard, and a 6.5\,m turning-room reserve while a slow decision is pending. Layer~2 runs a fast lane-and-speed controller trained with PPO inside Layer~1. Layer~3 wakes up only on events: a geometric replanner when a lane is blocked, and a novelty-triggered Qwen3-VL-8B model when an unusual visual cue appears. On 200 unseen SafeMetaDrive maps, shielded PPO averages 97.5\% route completion and 97.0\% zero-cost drives (two of three seeds reach 98.0--98.5\% completion with 1.0\% safety violations), matching an analytic tracker (97.5\% finished, 97.0\% zero-cost) and outperforming privileged IDM (79.5\% zero-cost, $p = 2.8 \times 10^{-9}$), PPO-Lag (best seed 50.5\%), and 5M-step CPO (best seed 43.5\%). Even pure from-scratch PPO with zero demonstrations reaches 89.3\% completion and 88.7\% zero-cost inside Layer~1. Under 6--8\,s planning delays on the same 200 maps, keeping 6.5\,m of turning room raises completion from 67\% to 95--96.5\% ($p < 10^{-15}$). Ported to \texttt{highway-env} (600 episodes per method), the same stack reaches 82.7\% crash-free driving while cutting slow-planner calls 57$\times$ over a matched always-ask baseline.
+\end{abstract}
+
+% ==============================================================================
+\section{Introduction}
+% ==============================================================================
+
+Driving mixes two very different timescales. Keeping a car inside its lane, yielding to crossing traffic, and braking before a stopped vehicle happen at 10--50\,Hz. Interpreting a rare visual cue---such as a construction worker holding a \textsc{stop} paddle, a flooded lane, or an unfamiliar detour sign---calls for a vision-language model (VLM) whose latency often ranges from one to several seconds~\citep{tian2024drivevlm,mei2024leapad,qian2024fasionad}.
+
+Connecting a slow model directly to a fast car exposes three coupled failure modes. First, if the car waits on the slow model before updating steering or braking, it collides during the wait. Second, if a fast braking filter protects the car without a way to revise its high-level plan, the car stops safely behind a blocked lane and stays frozen there~\citep{trautman2010freezing}. Third, even when a slow replanner is present, multi-second latency creates a geometric trap: a standard braking filter lets the car creep all the way up to a small safety buffer behind a stationary obstacle while the planner is still thinking. By the time the reply arrives and commands a lane change, the car sits too close to the obstacle's rear corner to swing into the adjacent lane without hitting it, so the car stalls anyway.
+
+We address all three failure modes with a single three-layer control architecture that uses only raw onboard observations:
+\begin{itemize}
+  \item \textbf{Layer 1 (Fast Safety Filter, 10\,Hz):} Enforces kinematic stopping distance, road-boundary steering limits, fresh gap checks when delayed replies arrive, a LiDAR crossing-traffic guard for lateral conflicts, and a \emph{turning-room reserve} that holds the car 6.5\,m further back while a lane-change decision is pending.
+  \item \textbf{Layer 2 (Fast Controller, 10\,Hz):} Tracks the active target lane and safe speed cap from a 12-dimensional pure-sensor feature vector. We train a PPO policy directly inside Layer~1, and compare both demonstration-warm-started PPO and pure from-scratch PPO (zero demonstrations) against a proportional-derivative analytic tracker.
+  \item \textbf{Layer 3 (Event-Triggered Slow Router):} Stays silent on routine roads and wakes up only when needed---a blocked-lane replanner for geometric deadlocks, and a visual VLM (Qwen3-VL-8B) triggered by DINOv2 PatchCore novelty or a LiDAR static-object backup when semantic judgment is required.
+\end{itemize}
+
+Evaluating this stack across 200 unseen SafeMetaDrive maps, 600 \texttt{highway-env} episodes per method, 4,000 irregular visual-scene control episodes, and 13 real-world traffic replays yields four main lessons. First, wrapping a fast RL controller in an observation-only geometric shield outperforms both privileged IDM and unshielded Safe-RL baselines (PPO-Lag and 5M-step CPO), even when PPO is trained from random weights with zero demonstrations. Second, the turning-room reserve has no effect at short delays (0--2\,s) but becomes critical past 4\,s, preventing a 28-point collapse at 6--8\,s ($p < 10^{-15}$). Third, event triggering does not beat a fair shielded always-ask baseline in safety ($p = 0.25$), but it cuts slow-planner calls 57$\times$. Fourth, on semantic-only hazards such as flaggers, geometry-only policies either ignore the sign 98--99\% of the time or freeze at harmless roadside decoys, whereas a novelty-triggered VLM separates real hazards from decoys.
+
+% ==============================================================================
+\section{Related Work}
+% ==============================================================================
+
+\textbf{Fast--slow driving with VLMs.} Several recent systems pair a slow VLM planner with a fast trajectory controller. DriveVLM-Dual~\citep{tian2024drivevlm} runs a VLM asynchronously alongside a conventional planner; LeapAD~\citep{mei2024leapad} separates analytic and heuristic processes around an experience bank; DiLu~\citep{wen2024dilu} uses reflective memory for LLM decisions. FASIONAD~\citep{qian2024fasionad}, FASIONAD++~\citep{qian2025fasionadpp}, and AdaDrive~\citep{zhang2025adadrive} adapt slow-model invocation rate using scene uncertainty or feedback. Our work adopts this dual-process structure and focuses on two under-examined control questions: how a fast safety filter should preserve geometric maneuverability during multi-second semantic latency, and how much of the system's safety comes from the shield versus the slow trigger or the learned tracker.
+
+\textbf{Safety filters, latency, and freezing.} Control Barrier Functions (CBFs) project nominal actions onto a safe set at control rate~\citep{ames2019cbf}. When state feedback is delayed over a teleoperation link, Periotto et~al.~\citep{periotto2024mpccbf} enlarge safety margins to account for stale measurements. In our setting, local LiDAR and speed sensors are fresh at every step; only the \emph{high-level maneuver choice} is delayed. Enlarging longitudinal clearance while a decision is pending therefore preserves lateral escape room rather than compensating for stale state. This directly mitigates the freezing-robot problem~\citep{trautman2010freezing} and complements event-triggered replanning frameworks such as CERT-Replan~\citep{suganda2026certreplan}.
+
+\textbf{Safe reinforcement learning and visual anomaly detection.} Constrained RL methods such as PPO-Lagrangian~\citep{ray2019benchmarking} and CPO~\citep{achiam2017cpo}, benchmarked in OmniSafe~\citep{ji2024omnisafe} on SafeMetaDrive~\citep{li2022metadrive}, learn end-to-end policies directly from raw observations under an episode cost limit. We test whether separating geometric safety (Layer~1) from fast control (Layer~2) lets standard PPO outperform end-to-end constrained RL under identical observations. To avoid querying a VLM on every frame, we use PatchCore~\citep{roth2022patchcore} over frozen DINOv2~\citep{oquab2024dinov2} patch features, paired with a LiDAR static-object backup trigger.
+
+% ==============================================================================
+\section{Problem Formulation and the Turning-Room Trap}
+% ==============================================================================
+
+Consider a car controlled at discrete period $\Delta t = 0.1\,\text{s}$ (10\,Hz) with continuous action $u_t = (u_{\text{steer}}, u_{\text{throt}}) \in [-1, 1]^2$. At every step $t$, the controller receives a raw observation $o_t \in \mathbb{R}^{259}$ containing 19 ego/navigation scalars and 240 planar LiDAR range measurements up to $R_{\max} = 50\,\text{m}$, and optionally a front RGB camera frame $I_t$. The controller never receives simulator object lists, ground-truth velocities of other vehicles, or road-network graphs.
+
+A high-level planner (Layer~3) chooses a discrete intent $m \in \{\text{stay}, \text{left}, \text{right}, \text{careful}, \text{stop}\}$, but its reply arrives after a semantic delay of $\tau \ge 0$ seconds ($K = \lceil \tau / \Delta t \rceil$ control steps). During those $K$ steps, the fast loop keeps receiving fresh observations $o_t$ and can still brake, but it remains committed to its previous lane target until the delayed reply arrives and passes a fresh safety check.
+
+\textbf{Why standard braking traps the car under delay.} Suppose a stationary obstacle blocks the car's current lane at distance $g_f$, while an adjacent lane of width $w \approx 3.5\,\text{m}$ is open. A standard safety filter enforces a minimum stopping clearance $c_0 \approx 3.2\,\text{m}$ behind the obstacle. If $\tau$ is short (under 2\,s), the lane-change reply arrives while the car is still 15--25\,m upstream, leaving ample longitudinal distance to steer around the obstacle.
+
+When $\tau$ grows to 4--8\,s, however, the car continues advancing under its old ``stay in lane'' intent and comes to rest at distance $c_0$ behind the obstacle's rear bumper. To swing laterally by half a lane width plus vehicle width ($\Delta y \approx 2.6\,\text{m}$) without clipping the obstacle's corner, a front-steered vehicle with minimum turning radius $R_{\min} = L / \tan\delta_{\max}$ requires a longitudinal clearance of at least
+\begin{equation}
+  d_{\text{turn}} \approx \sqrt{R_{\min}^2 - (R_{\min} - \Delta y)^2} \approx \sqrt{2 R_{\min} \Delta y}.
+\end{equation}
+For typical passenger-car geometry ($L \approx 2.7\,\text{m}$, $\delta_{\max} \approx 35^\circ$, $R_{\min} \approx 3.9\,\text{m}$), even an aggressive turn needs $d_{\text{turn}} \approx 4.5$--$6\,\text{m}$ of clearance, and smooth forward-only lane tracking needs more. Whenever $c_0 < d_{\text{turn}}$, stopping at $c_0$ leaves the escape lane \emph{geometrically unreachable}: the delayed reply arrives safely, but the car cannot turn out without triggering an immediate nose-collision stop. Adding a temporary reserve $r_{\text{opt}}$ so that $c_0 + r_{\text{opt}} > d_{\text{turn}}$ while a decision is pending keeps the escape maneuver feasible regardless of how long the slow planner takes.
+
+% ==============================================================================
+\section{Method}
+% ==============================================================================
+
+Figure~\ref{fig:arch} summarizes the three-layer architecture. Every control decision passes through the same pipeline: raw observation decoding, Layer~3 event routing, Layer~2 fast action proposal, and Layer~1 safety projection.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig1_architecture.png}
+  \caption{Three-layer observation-only driving architecture. Layer~2 proposes continuous steering and throttle at 10\,Hz; Layer~1 projects commands onto stopping-distance, road-edge, crossing-traffic, and turning-room constraints; Layer~3 wakes up only on blocked-lane or visual-anomaly events.}
+  \label{fig:arch}
+\end{figure}
+
+\subsection{Pure-Observation Road and Gap Reconstruction}
+
+From the 19 ego/navigation entries in $o_t$, we extract left and right road-edge distances $(d_L, d_R)$, heading error $\theta_e$ relative to the road centerline, forward speed $v$, yaw rate $\dot{\psi}$, upcoming checkpoint vectors, and the radii and directions of the next two bends $(R_1, s_1)$ and $(R_2, s_2)$. We estimate road width $W = d_L + d_R$, lane count $N_{\text{lane}} = \max(1, \text{round}(W / 3.5))$, and equally spaced lane centers $c_k$ measured from the left road edge.
+
+Each of the 240 normalized LiDAR ranges $\rho_i \in [0, 1]$ at azimuth $\phi_i$ maps to a hit point $(x_i, y_i) = (R_{\max}\rho_i \cos\phi_i,\; R_{\max}\rho_i \sin\phi_i)$ in the ego frame (ignoring non-returns $\rho_i \ge 0.995$). Rotating by the road heading error $\theta_e$ projects every hit into road-aligned coordinates $(s_i, d_i)$, where $s_i$ is longitudinal distance along the road and $d_i$ is lateral offset from the left road edge:
+\begin{align}
+  s_i &= x_i \cos\theta_e - y_i \sin\theta_e, \\
+  d_i &= d_L + x_i \sin\theta_e + y_i \cos\theta_e.
+\end{align}
+For each lane $k \in \{0, \dots, N_{\text{lane}}-1\}$, we collect hits whose lateral coordinate lies within $\pm 1.55\,\text{m}$ of lane center $c_k$, and compute the front clear gap $g_f(k) = \min\{s_i : s_i > 0\}$ and rear clear gap $g_r(k) = \min\{-s_i : s_i < 0\}$ (defaulting to $R_{\max}$ when clear). We also compute a direct-nose clearance $d_{\text{nose}}$ over hits inside a narrow forward cone in front of the ego bumper.
+
+\subsection{Layer 1: Fast Safety Filter and Crossing Guard}
+
+Layer~1 runs at every 10\,Hz step and enforces five geometric and semantic constraints on Layer~2's proposed action.
+
+\textbf{Stopping-distance speed cap and turning-room reserve.} Let $g_{\text{eff}} = \min(g_f(k^*), d_{\text{nose}})$ be the effective forward clearance for the active target lane $k^*$, and let $\hat{v}_f$ be the exponentially smoothed speed of the lead object estimated from consecutive front-gap differences. With reaction headway $T_h = 1.15\,\text{s}$, base clearance $c_0 = 3.2\,\text{m}$, and comfortable braking deceleration $a_b = 4.2\,\text{m/s}^2$, the available stopping distance is
+\begin{equation}
+  d_{\text{avail}} = \max\!\bigl(0,\; g_{\text{eff}} - (c_0 + r_{\text{opt}})\bigr).
+\end{equation}
+The reserve $r_{\text{opt}}$ is a simple two-state switch:
+\begin{equation}
+  r_{\text{opt}} = \begin{cases}
+    6.5\,\text{m} & \text{if } \text{pending} \lor (g_f(k^*) < 24\,\text{m} \land \hat{v}_f < 3\,\text{m/s}) \\
+                  & \quad \text{and not yet mid-transition,} \\
+    0\,\text{m}   & \text{otherwise.}
+  \end{cases}
+\end{equation}
+Crucially, as soon as Layer~3's lane-change reply is admitted and the car begins shifting laterally ($|c_{k^*} - d_L| \ge 0.9\,\text{m}$), $r_{\text{opt}}$ drops to $0$ so the car can use the reserved pocket to steer cleanly around the obstacle. Solving the kinematic braking bound $v T_h + (v^2 - \hat{v}_f^2)/(2 a_b) \le d_{\text{avail}}$ yields the longitudinal speed cap:
+\begin{equation}
+  v_{\text{cap}} = -a_b T_h + \sqrt{(a_b T_h)^2 + \hat{v}_f^2 + 2 a_b d_{\text{avail}}}.
+\end{equation}
+We take the minimum of $v_{\text{cap}}$ and a curve-speed bound $\sqrt{a_{\text{lat}} R}$ ($a_{\text{lat}} = 2.0\,\text{m/s}^2$) to form a safe throttle upper bound $u_{\text{throt}}^{\text{safe}}$, and clamp Layer~2's throttle via $u_{\text{throt}} \leftarrow \min(u_{\text{throt}}, u_{\text{throt}}^{\text{safe}})$.
+
+\textbf{Road-boundary steering guard.} Whenever the car approaches within $m_b = 1.65\,\text{m}$ of either road edge, Layer~1 overrides Layer~2's steering inward, bypassing normal steering-rate limits:
+\begin{align}
+  u_{\text{steer}} &\le -1.35\,(m_b - d_L) \quad \text{if } d_L < m_b, \\
+  u_{\text{steer}} &\ge +1.35\,(m_b - d_R) \quad \text{if } d_R < m_b.
+\end{align}
+
+\textbf{Fresh lane-admission gate.} Because a Layer~3 reply may arrive seconds after the request was issued, Layer~1 never trusts a stale target lane blindly. Upon arrival of a proposed lane $k_{\text{new}}$, Layer~1 re-evaluates the live LiDAR gaps and admits the switch only if
+\begin{equation}
+  g_f(k_{\text{new}}) \ge \max(9.5,\; 1.2 v + 3.0), \quad
+  g_r(k_{\text{new}}) \ge \max(9.5,\; 0.85 v + 2.0),
+\end{equation}
+with slightly relaxed thresholds ($6.0\,\text{m}$ / $7.0\,\text{m}$) if the car has been stopped ($v < 0.8\,\text{m/s}$) for over 1\,s. If the adjacent lane has filled in during the wait, the stale reply is rejected safely.
+
+\textbf{LiDAR crossing-traffic guard.} Lane-aligned gap checks miss traffic approaching from the side at roundabout entries and intersections. To handle lateral conflicts using only the 259-float observation, Layer~1 runs an 8-frame LiDAR cluster tracker:
+\begin{enumerate}[leftmargin=1.25em,itemsep=0.12em,topsep=0.2em]
+  \item \emph{Clustering:} Adjacent LiDAR rays whose 2D hit points lie within $1.5\,\text{m}$ are grouped into clusters; each cluster is summarized by its centroid $p_j \in \mathbb{R}^2$.
+  \item \emph{Ego-motion compensation:} Stored track histories from step $t-1$ are transformed into the current ego frame using observed speed $v$ and yaw rate $\dot{\psi}$:
+  \begin{equation}
+    p_{t-1 \to t} = R(-\dot{\psi}\Delta t)\bigl(p_{t-1} - [v\Delta t,\; 0]^\top\bigr).
+  \end{equation}
+  \item \emph{Velocity estimation:} Tracks are associated to current centroids by nearest neighbor (gate $2.2\,\text{m}$). Over the most recent $H \le 8$ ego-compensated positions, we fit a constant-velocity vector $\hat{v}_j \in \mathbb{R}^2$ by ordinary least squares.
+  \item \emph{Corridor conflict test:} For each moving cluster ($\|\hat{v}_j\| \ge 1.2\,\text{m/s}$), we project its position $p_j + \hat{v}_j t'$ over $t' \in [0, 3.0]\,\text{s}$ against the ego vehicle's swept forward corridor. If any moving cluster enters the corridor within 3\,s, Layer~1 commands full yielding ($v_{\text{des}} = 0$) until the path clears.
+\end{enumerate}
+
+\textbf{Semantic lease enforcement.} When Layer~3b issues a \textsc{stop} lease, Layer~1 overrides throttle to full braking ($-1.0$) until $v < 0.2\,\text{m/s}$. When it issues a \textsc{careful} lease, Layer~1 caps cruise speed at 70\% of nominal.
+
+\subsection{Layer 2: Fast Control Inside the Safety Filter}
+
+Layer~2 maps the active lane target $c_{k^*}$ and Layer~1's safe speed cap $v_{\text{des}}$ to continuous steering and throttle $(u_{\text{steer}}, u_{\text{throt}})$. Rather than feeding all 259 raw floats directly to a tracker, we construct a compact 12-dimensional pure-sensor state vector:
+\begin{equation}
+  \phi_t = \Bigl[\alpha,\; \tfrac{v}{15},\; \tfrac{v_{\text{des}}}{15},\; \tfrac{d_L - c_{k^*}}{5},\; \theta_e,\; 10\kappa_1,\; 10\kappa_2,\; \tfrac{d_L}{10},\; \tfrac{d_R}{10},\; \tfrac{x_{\text{cp}}}{30},\; \tfrac{y_{\text{cp}}}{15},\; u_{\text{steer}, t-1}\Bigr],
+\end{equation}
+where $\alpha = \text{atan2}(d_L - c_{k^*}, \max(3, 0.6 v)) + \theta_e$ is the lookahead angle, $\kappa_1 = s_1/R_1$ and $\kappa_2 = s_2/R_2$ are the signed current and upcoming bend curvatures, and $(x_{\text{cp}}, y_{\text{cp}})$ is the next navigation checkpoint in the ego frame. Every entry comes strictly from $o_t$ and previous actions.
+
+We compare three Layer~2 controllers behind the exact same Layer~1 and Layer~3:
+\begin{itemize}
+  \item \textbf{Shielded PPO:} A $64\times 64$ $\tanh$ MLP trained with PPO~\citep{schulman2017ppo} directly inside SafeMetaDrive with Layer~1 active on every step, so training and deployment dynamics match identically. We warm-start with 30,000 behavior-cloning transitions from the analytic tracker and fine-tune with PPO (500k steps, lr $5\times10^{-5}$ linearly decayed, KL cap 0.015, $\log\sigma_0 = -2.5$). The reward combines native progress with penalties for steering jitter ($-0.15|\Delta u_{\text{steer}}|$), safety cost ($-15c$), and road departure ($-35$), plus a $+30$ arrival bonus.
+  \item \textbf{Pure From-Scratch PPO (0 demos):} The exact same $64\times 64$ MLP trained from random weights with \emph{zero} demonstrations for 1M steps inside Layer~1 using standard CleanRL continuous-control PPO defaults (lr $3\times10^{-4}$ linearly decayed, rollout 2048, minibatch 64, 10 epochs, clip 0.2, $\log\sigma_0 = -0.5$), adding a mild lane-centering penalty $-0.10\min(|d_L - c_{k^*}|, 4)$.
+  \item \textbf{Analytic tracker:} A proportional-derivative steering law ($u_{\text{steer}} = 1.45\theta_e - \frac{0.36}{1+0.05v}(c_{k^*} - d_L) + u_{\text{ff}}$ with gentle curve feedforward) plus proportional speed tracking, with an optional 6-step linear steering blend across lane switches.
+\end{itemize}
+
+Training RL \emph{inside} Layer~1 changes the learning problem fundamentally: the policy never has to rediscover emergency braking or road-edge recovery through destructive trial-and-error crashes, so it can devote its capacity to smooth lane tracking and curve entry.
+
+\subsection{Layer 3: Event-Triggered Geometric and Visual Routing}
+
+We separate Layer~3 into two clean modules so geometric replanning and visual reasoning are never conflated.
+
+\textbf{Layer 3a (Geometric blocked-lane replanner).} Stays silent while the current lane is clear. It triggers only when $g_f(k^*) < \max(26\,\text{m}, 2.8 v)$ or the car is stuck ($v < 0.8\,\text{m/s}$ for 1\,s). It evaluates adjacent lanes $k^* \pm 1$ and proposes a switch if an adjacent lane passes the admission check and offers at least $6\,\text{m}$ more forward clearance (or $2\,\text{m}$ when stuck). The reply is queued for $K = \lceil \tau / \Delta t \rceil$ steps to model planner latency.
+
+\textbf{Layer 3b (Visual VLM reasoner).} Handles irregular scenes where LiDAR geometry is ambiguous (e.g., a flagger holding a \textsc{stop} paddle vs.\ a pedestrian on the shoulder or a billboard). A frozen DINOv2-Small PatchCore detector~\citep{roth2022patchcore,oquab2024dinov2} scores each camera frame against a 20,000-patch bank of normal driving. Because camera appearance shifts can occasionally cause PatchCore to miss a distant prop, we add a LiDAR static-object backup trigger (10--40\,m ahead) and schedule a second look when the car closes within 20\,m so signs are clearly legible. When triggered, \texttt{Qwen3-VL-8B-Instruct}~\citep{bai2025qwen} receives the camera image plus observation-derived lane context and outputs \textsc{normal}, \textsc{careful}, or \textsc{stop}. During a \textsc{stop} hold, the VLM answers a scenario-neutral binary question (keep waiting vs.\ proceed slowly); the hold releases into \textsc{careful} driving only after two consecutive replies with $P(\text{proceed}) \ge 0.47$.
+
+% ==============================================================================
+\section{Experimental Setup}
+% ==============================================================================
+
+\textbf{Strict split separation.} All design choices, thresholds, and checkpoint epochs were selected strictly on development splits, and the frozen system was evaluated \emph{once} on untouched final splits (Table~\ref{tab:splits}). Every binary rate is reported with a Wilson 95\% confidence interval, every mean cost with a 10,000-resample percentile bootstrap 95\% interval, and every head-to-head map comparison with an exact two-sided McNemar test.
+
+\begin{table}[t]
+\centering
+\caption{Train, development, and frozen final test splits across all benchmarks.}
+\label{tab:splits}
+\footnotesize
+\begin{tabular}{@{}lll@{}}
+\toprule
+Benchmark & Maps / Seeds & Role \\
+\midrule
+SafeMetaDrive & 0--99 (100 maps) & RL training \\
+SafeMetaDrive & 100--149, 500--549, 600--649 & Dev \& selection \\
+Irregular visual & 1000--1049 (50$\times$8 scenes) & Dev \& VLM tuning \\
+\texttt{highway-env} & 100--149 (50$\times$3 envs) & Dev \\
+\midrule
+\textbf{SafeMetaDrive} & \textbf{2000--2199 (200 maps)} & \textbf{Frozen final test} \\
+\textbf{Irregular visual} & \textbf{3000--3099 (100$\times$8 scenes)} & \textbf{Frozen final test} \\
+\textbf{\texttt{highway-env}} & \textbf{1000--1199 (200$\times$3 envs)} & \textbf{Frozen final test} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Benchmarks and baselines.}
+\begin{itemize}
+  \item \textbf{SafeMetaDrive}~\citep{li2022metadrive} (v0.4.3): 3-block procedural maps, \texttt{accident\_prob=0.8}, \texttt{traffic\_density=0.05}, horizon 1,000. Baselines: MetaDrive's built-in IDM~\citep{treiber2000idm} (which reads privileged simulator object lists), OmniSafe~\citep{ji2024omnisafe} PPO-Lag and CPO (3 seeds each, checkpoints selected on dev maps 100--149; for each algorithm we report its stronger training budget: 1M-step study config for PPO-Lag and 5M-step OmniSafe defaults with observation normalization for CPO), and MetaDrive's official PPO-Expert as an unsafe-RL reference (trained without safety-cost penalties).
+  \item \textbf{Irregular visual scenes:} Eight MetaDrive scenarios---flagger with \textsc{stop} sign, wet road closure, pedestrian in lane, lane-closed sign, roadside billboard (decoy), shoulder pedestrian (decoy), rain on clean road, and clean road---comparing five non-VLM controls (\texttt{normal}, \texttt{always-careful}, \texttt{lidar-careful}, \texttt{lidar-stop}, and ground-truth \texttt{oracle}) on 100 unseen maps (3000--3099) alongside Layer~3b VLM pilots on dev maps (1000--1049).
+  \item \textbf{\texttt{highway-env}}~\citep{leurent2018highwayenv}: 200 fresh seeds in each of \texttt{highway-v0}, \texttt{merge-v1}, and \texttt{roundabout-v1} (600 episodes per method) under 10\,Hz control and 1.5\,s slow-planner delay, using 10-vehicle \texttt{Kinematics} observations rotated into the ego heading frame.
+  \item \textbf{Real-world sensor replays:} 13 traffic scenes bundled with MetaDrive's \texttt{ScenarioEnv} (3 Waymo~\citep{ettinger2021waymo} and 10 nuScenes~\citep{caesar2020nuscenes}) as a qualitative real-sensor transfer check.
+\end{itemize}
+
+% ==============================================================================
+\section{Experiments}
+% ==============================================================================
+
+We organize our evaluation around five concrete questions.
+
+\subsection{Q1: Observation-Only Stack vs.\ Privileged IDM and Safe-RL}
+
+Table~\ref{tab:smd} and Figure~\ref{fig:smd} compare all methods on 200 untouched SafeMetaDrive maps (2000--2199). Because MetaDrive charges $+1$ cost on every step of a continuing contact, raw mean cost can be skewed by a single stuck episode; we therefore report both \emph{zero-cost finished} and \emph{any-cost episodes} as our primary safety metrics.
+
+\begin{table*}[t]
+\centering
+\caption{SafeMetaDrive frozen final evaluation on 200 untouched maps (2000--2199). All methods observe only the 259-dim LiDAR + ego vector except IDM (privileged simulator objects). Brackets show 95\% Wilson (rates) or bootstrap (cost) intervals; paired column gives exact two-sided McNemar tests (Analytic-only / Other-only zero-cost wins).}
+\label{tab:smd}
+\scriptsize
+\begin{tabular}{@{}lrrrrrrl@{}}
+\toprule
+Method & $n$ & Finished & Zero-cost finished & Any-cost eps & Mean cost [95\% CI] & Steps & Paired vs.\ Analytic \\
+\midrule
+\textbf{Ours (Shielded PPO, seed 0)} & 200 & \textbf{98.0\%} [95.0, 99.2] & \textbf{98.0\%} [95.0, 99.2] & \textbf{1.0\%} [0.3, 3.6] & \textbf{0.010} [0.000, 0.025] & 574 & 2 / 4, $p=0.69$ \\
+\textbf{Ours (Shielded PPO, seed 1)} & 200 & \textbf{98.5\%} [95.7, 99.5] & \textbf{98.0\%} [95.0, 99.2] & \textbf{1.0\%} [0.3, 3.6] & \textbf{0.040} [0.000, 0.120] & 577 & 3 / 5, $p=0.73$ \\
+\textbf{Ours (Shielded PPO, seed 2)} & 200 & 96.0\% [92.3, 98.0] & 95.0\% [91.0, 97.3] & 4.5\% [2.4, 8.3] & 0.680 [0.025, 1.970] & 564 & 6 / 2, $p=0.29$ \\
+\addlinespace[2pt]
+Ours (From-Scratch PPO, 0 demos, s0) & 200 & 85.0\% [79.4, 89.3] & 84.5\% [78.8, 88.9] & 9.0\% [5.8, 13.8] & 0.245 [0.075, 0.525] & 590 & 28 / 3, $p=4.7\text{e-}6$ \\
+Ours (From-Scratch PPO, 0 demos, s1) & 200 & 91.5\% [86.8, 94.6] & 90.0\% [85.1, 93.4] & 3.0\% [1.4, 6.4] & 0.090 [0.015, 0.190] & 594 & 20 / 6, $p=0.0094$ \\
+Ours (From-Scratch PPO, 0 demos, s2) & 200 & 91.5\% [86.8, 94.6] & 91.5\% [86.8, 94.6] & 2.0\% [0.8, 5.0] & 0.035 [0.005, 0.085] & 592 & 17 / 6, $p=0.035$ \\
+\addlinespace[2pt]
+\textbf{Ours (Analytic formula)} & 200 & \textbf{97.5\%} [94.3, 98.9] & \textbf{97.0\%} [93.6, 98.6] & 3.0\% [1.4, 6.4] & 0.055 [0.010, 0.125] & 560 & \textit{Reference} \\
+\midrule
+Ablation: no crossing guard & 200 & 95.5\% [91.7, 97.6] & 91.5\% [86.8, 94.6] & 8.5\% [5.4, 13.2] & 1.910 [0.250, 4.920] & 525 & 14 / 3, $p=0.013$ \\
+Ablation: no safety filter & 200 & 96.0\% [92.3, 98.0] & 83.0\% [77.2, 87.6] & 17.0\% [12.4, 22.8] & 1.730 [1.030, 2.550] & 501 & 30 / 2, $p=2.5\text{e-}7$ \\
+Ablation: no replanning (L3a off) & 200 & 54.0\% [47.1, 60.8] & 53.5\% [46.6, 60.3] & 3.5\% [1.7, 7.0] & 0.050 [0.015, 0.095] & 739 & 88 / 1, $p=2.9\text{e-}25$ \\
+Ablation: no steering blending & 200 & 97.5\% [94.3, 98.9] & 97.0\% [93.6, 98.6] & 3.0\% [1.4, 6.4] & 0.050 [0.010, 0.110] & 558 & 1 / 1, $p=1.0$ \\
+\midrule
+IDM \textit{(privileged simulator objects)} & 200 & 85.0\% [79.4, 89.3] & 79.5\% [73.4, 84.5] & 20.5\% [15.5, 26.6] & 0.990 [0.365, 1.860] & 429 & 37 / 2, $p=2.8\text{e-}9$ \\
+PPO-Lag (1M) seed 0 & 200 & 49.0\% [42.2, 55.9] & 38.5\% [32.0, 45.4] & 61.5\% [54.6, 68.0] & 2.140 [1.605, 2.760] & 424 & 119 / 2, $p=5.6\text{e-}33$ \\
+PPO-Lag (1M) seed 1 & 200 & 60.5\% [53.6, 67.0] & 50.5\% [43.6, 57.4] & 49.5\% [42.6, 56.4] & 1.655 [1.235, 2.115] & 477 & 97 / 4, $p=3.4\text{e-}24$ \\
+PPO-Lag (1M) seed 2 & 200 & 48.5\% [41.7, 55.4] & 35.0\% [28.7, 41.8] & 65.0\% [58.2, 71.3] & 2.220 [1.725, 2.770] & 387 & 126 / 2, $p=4.9\text{e-}35$ \\
+CPO (5M) seed 0 & 200 & 31.0\% [25.0, 37.7] & 25.0\% [19.5, 31.4] & 31.0\% [25.0, 37.7] & 22.415 [7.550, 40.615] & 710 & 147 / 3, $p=7.9\text{e-}40$ \\
+CPO (5M) seed 1 & 200 & 53.5\% [46.6, 60.3] & 43.5\% [36.8, 50.4] & 45.0\% [38.3, 51.9] & 14.530 [5.375, 26.395] & 506 & 111 / 4, $p=3.5\text{e-}28$ \\
+CPO (5M) seed 2 & 200 & 17.5\% [12.9, 23.4] & 16.0\% [11.6, 21.7] & 48.5\% [41.7, 55.4] & 7.515 [0.965, 18.615] & 574 & 167 / 5, $p=4.1\text{e-}43$ \\
+MetaDrive PPO-Expert \textit{(unsafe ref)} & 200 & 55.0\% [48.1, 61.7] & 46.5\% [39.7, 53.4] & 45.0\% [38.3, 51.9] & 187.370 [141.145, 235.465] & 609 & 102 / 1, $p=2.1\text{e-}29$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig2_safemetadrive.png}
+  \caption{Zero-cost completion ($\uparrow$) and any-cost episode rate ($\downarrow$) on 200 untouched SafeMetaDrive maps (2000--2199). Both shielded PPO and pure from-scratch PPO (0 demos) inside Layer~1 outperform privileged IDM and end-to-end Safe-RL.}
+  \label{fig:smd}
+\end{figure}
+
+Using only raw 259-float observations, Shielded PPO averages 97.5\% finished, 97.0\% zero-cost, and 2.2\% any-cost episodes across three seeds---matching the analytic formula controller ($p \in [0.29, 0.73]$). Two of three seeds reach 98.0\% and 98.5\% completion with 98.0\% zero-cost and only 1.0\% any-cost episodes (2 maps out of 200; mean cost 0.010 on seed 0), cutting the analytic controller's violation rate by two-thirds.
+
+By contrast, privileged IDM finishes 85.0\% of routes with 79.5\% zero-cost and 20.5\% any-cost episodes (paired $p = 2.8 \times 10^{-9}$ vs.\ our stack). End-to-end Safe-RL baselines without geometric shielding struggle far more: PPO-Lag peaks at 60.5\% finished / 50.5\% zero-cost (seed 1), and 5M-step CPO peaks at 53.5\% finished / 43.5\% zero-cost (seed 1, mean cost 14.53). MetaDrive's official PPO-Expert finishes 55.0\% of routes but incurs a mean safety cost of 187.4 because it ignores cones and roadblocks.
+
+\subsection{Q2: Component Ablations and Pure From-Scratch RL}
+
+Single-switch ablations inside the same stack (middle block of Table~\ref{tab:smd}) separate what each piece contributes:
+\begin{itemize}
+  \item \textbf{Safety filter off:} Any-cost episodes jump nearly sixfold, from 3.0\% to 17.0\% ($p = 2.5 \times 10^{-7}$), and zero-cost completion drops from 97.0\% to 83.0\%.
+  \item \textbf{Crossing-traffic guard off:} Any-cost episodes nearly triple from 3.0\% to 8.5\% ($p = 0.013$), and mean cost rises from 0.055 to 1.910 due to lateral collisions at roundabout entries and intersections.
+  \item \textbf{Replanning (Layer~3a) off:} Completion collapses from 97.5\% to 54.0\% ($p = 2.9 \times 10^{-25}$) while safety stays high (3.5\% any-cost): the car stops safely behind roadblocks and times out.
+  \item \textbf{Steering blending off:} Zero measurable difference on 200 maps (1 map each way, $p = 1.0$).
+\end{itemize}
+
+To test whether Layer~2's PPO performance depends on imitation from the analytic controller, we trained the same 12-dim network from random weights with \emph{zero} demonstrations for 1M steps inside Layer~1. Across three seeds, pure from-scratch PPO averages 89.3\% finished, 88.7\% zero-cost, and 4.7\% any-cost (mean cost 0.123), with two of three seeds hitting 91.5\% completion and 2.0--3.0\% violations. Thus, pure RL with zero demonstrations inside Layer~1 still beats privileged IDM by +9.2 points in zero-cost completion and nearly doubles unshielded 5M CPO and 1M PPO-Lag.
+
+\subsection{Q3: When Does the Turning-Room Trap Appear?}
+
+We swept Layer~3a's reply delay $\tau$ from 0\,s to 8\,s on all 200 untouched SafeMetaDrive maps, toggling only the 6.5\,m turning-room reserve (Table~\ref{tab:delay}, Figure~\ref{fig:delay}).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig3_delay_reserve.png}
+  \caption{Route completion vs.\ slow-planner delay on 200 untouched SafeMetaDrive maps (2000--2199). Without the 6.5\,m reserve, completion falls sharply past 4\,s as the car stops too close to obstacles to steer around them.}
+  \label{fig:delay}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Delay sweep on 200 untouched SafeMetaDrive maps (2000--2199). Paired column lists (reserve-only / no-reserve-only) finished routes and exact two-sided McNemar $p$-value.}
+\label{tab:delay}
+\footnotesize
+\begin{tabular}{@{}rrrr@{}}
+\toprule
+Delay $\tau$ & Reserve 6.5\,m & No reserve (0\,m) & Paired (R / NR), $p$ \\
+\midrule
+0\,s & 97.5\% & 97.5\% & 0 / 0, $p = 1.0$ \\
+1\,s & 98.0\% & 97.0\% & 3 / 1, $p = 0.62$ \\
+2\,s & 95.5\% & 93.5\% & 9 / 5, $p = 0.42$ \\
+4\,s & \textbf{96.0\%} & 89.0\% & 19 / 5, $p = 0.0066$ \\
+6\,s & \textbf{96.5\%} & 67.5\% & 60 / 2, $p = 8.5\text{e-}16$ \\
+8\,s & \textbf{95.0\%} & 67.0\% & 57 / 1, $p = 4.1\text{e-}16$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The empirical curve matches the geometric mechanism in Section~3. At 0--2\,s, the reply arrives before the car reaches the obstacle, so the reserve makes no significant difference ($p \ge 0.42$). At 4\,s, enough blocked-lane encounters creep inside the turning radius that completion drops significantly without the reserve (89.0\% vs.\ 96.0\%, $p = 0.0066$). At 6--8\,s, the no-reserve car stalls on roughly a third of all maps (67.0--67.5\%), whereas keeping 6.5\,m of turning room holds completion at 95.0--96.5\% ($p < 10^{-15}$).
+
+\subsection{Q4: Where Does a Visual VLM Add Value Beyond LiDAR?}
+
+Table~\ref{tab:irregular} evaluates five geometry-only and oracle arms across eight irregular visual scenes on 100 unseen maps (3000--3099, 4,000 episodes total), alongside Layer~3b's Qwen3-VL-8B development pilot on maps 1000--1049.
+
+\begin{table*}[t]
+\centering
+\caption{Irregular visual scenes on 100 unseen maps (3000--3099, 5 non-VLM arms = 4,000 episodes). Geometry-only policies either blow past the flagger's \textsc{stop} sign (98--99/100) or freeze for over 50\,s at harmless roadside decoys.}
+\label{tab:irregular}
+\footnotesize
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Arm (maps 3000--3099, $n = 100$ per scene) & Flagger \textsc{stop} passed & Wet-closed crashes & Decoy wait (billboard / shoulder) & Clean route \% \\
+\midrule
+Normal (no VLM) & 99/100 & 8/100 & 0.4\,s / 0.4\,s & 52\% \\
+Always-Careful (no VLM) & 98/100 & 2/100 & 0.4\,s / 0.3\,s & 44\% \\
+LiDAR $\rightarrow$ Careful (no VLM) & 98/100 & 1/100 & 0.4\,s / 0.4\,s & 49\% \\
+LiDAR $\rightarrow$ Stop (no VLM) & 0/100 & 0/100 & \textbf{51.2\,s / 51.5\,s} \textit{(freezes)} & 30\% \\
+Oracle (ground-truth semantic label) & 0/100 & 1/100 & 0.4\,s / 0.4\,s & 52\% \\
+\midrule
+\textbf{Ours + Qwen3-VL-8B (Layer 3b)} & \multicolumn{4}{l}{\textit{Dev split (1000--1049): 12/49 passed, 8/49 stuck, decoys clean (3000--3099 GPU run pending)}} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+The five non-VLM arms expose a clean separation between geometry and semantics. Normal driving, Always-Careful driving, and LiDAR$\rightarrow$Careful ignore the flagger's \textsc{stop} sign 98--99 times out of 100 because a roadside human looks identical to a harmless pedestrian in LiDAR. Stopping for every roadside LiDAR cluster (\texttt{LiDAR}$\rightarrow$\texttt{Stop}) obeys the flagger (0/100 passed) only by freezing for over 51\,s at every billboard and shoulder pedestrian, cutting clean-road progress to 30\%. Adding Layer~3b (PatchCore + LiDAR backup + 20\,m second look + verified hold release) cuts flagger violations to 12/49 on the development split without triggering needless stops on decoys. A 24\% miss rate still falls short of road-ready reliability, but it shows why a selective VLM is needed alongside fast geometric shielding.
+
+\subsection{Q5: Cross-Simulator and Real-Sensor Transfer}
+
+To test whether the architecture transfers outside MetaDrive, we ported Layer~1's stopping-distance filter, constant-velocity crossing guard, turning-room reserve, and event trigger to \texttt{highway-env} across 200 fresh seeds in three environments (600 episodes per method, 1.5\,s slow-planner delay). Table~\ref{tab:highway} and Figure~\ref{fig:highway} report the results.
+
+\begin{table*}[t]
+\centering
+\caption{Cross-simulator transfer on \texttt{highway-env} (seeds 1000--1199, 200 episodes per environment = 600 per method, 1.5\,s slow-planner delay). Paired column compares overall crash-free episodes against Ours (exact two-sided McNemar test).}
+\label{tab:highway}
+\scriptsize
+\begin{tabular}{@{}lrrrrrrl@{}}
+\toprule
+Method & \texttt{highway-v0} & \texttt{merge-v1} & \texttt{roundabout-v1} & Overall crash-free & Calls/ep & Paired vs.\ Ours \\
+\midrule
+\textbf{Ours (event + filter + guard + reserve)} & 80.5\% [74.5, 85.4] & 100.0\% [98.1, 100.0] & 67.5\% [60.7, 73.6] & \textbf{82.7\%} [79.4, 85.5] & \textbf{3.7} & --- \\
+Event + filter + guard, no reserve & 79.0\% [72.8, 84.1] & 100.0\% [98.1, 100.0] & 68.0\% [61.2, 74.1] & 82.3\% [79.1, 85.2] & 3.8 & 19 / 17, $p = 0.87$ \\
+Ours without crossing guard & 79.5\% [73.4, 84.5] & 100.0\% [98.1, 100.0] & 50.5\% [43.6, 57.4] & 76.7\% [73.1, 79.9] & 2.9 & 53 / 17, $p = 2.0\text{e-}5$ \\
+Always-ask 10\,Hz \textbf{with} same filter & 79.5\% [73.4, 84.5] & 100.0\% [98.1, 100.0] & 63.0\% [56.1, 69.4] & 80.8\% [77.5, 83.8] & 210.7 & 43 / 32, $p = 0.25$ \\
+Static safety filter (no replanning) & 74.0\% [67.5, 79.6] & 83.0\% [77.2, 87.6] & 71.0\% [64.4, 76.8] & 76.0\% [72.4, 79.2] & 0.0 & 82 / 42, $p = 4.0\text{e-}4$ \\
+Unshielded fast driver & 10.0\% [6.6, 14.9] & 99.0\% [96.4, 99.7] & 58.0\% [51.1, 64.6] & 55.7\% [51.7, 59.6] & 0.0 & 193 / 31, $p = 9.0\text{e-}30$ \\
+Always-ask 10\,Hz, no filter & 4.5\% [2.4, 8.3] & 39.5\% [33.0, 46.4] & 57.5\% [50.6, 64.1] & 33.8\% [30.2, 37.7] & 129.4 & 321 / 28, $p = 3.0\text{e-}64$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig4_highway_env.png}
+  \caption{Crash-free rates on \texttt{highway-env} (600 episodes per method, 1.5\,s delay). The crossing guard lifts \texttt{roundabout-v1} from 50.5\% to 67.5\% ($p = 2\times 10^{-5}$), while event triggering matches shielded always-ask with 57$\times$ fewer calls.}
+  \label{fig:highway}
+\end{figure}
+
+Three findings transfer directly from SafeMetaDrive:
+\begin{enumerate}[leftmargin=1.25em,itemsep=0.12em,topsep=0.2em]
+  \item \textbf{Shielding + replanning lifts safety:} Crash-free driving rises from 55.7\% (unshielded) and 76.0\% (static filter) to 82.7\% ($p = 4\times 10^{-4}$ vs.\ static filter), with 100.0\% on \texttt{merge-v1}.
+  \item \textbf{The crossing guard solves roundabout merges:} Removing the crossing guard drops \texttt{roundabout-v1} from 67.5\% to 50.5\% ($p = 2\times 10^{-5}$).
+  \item \textbf{Event triggering buys compute savings, not extra safety over a fair shielded timer:} Polling at 10\,Hz \emph{behind the same Layer~1 filter} is statistically as safe as event triggering (80.8\% vs.\ 82.7\%, $p = 0.25$), but issues 57$\times$ more slow-planner calls (210.7 vs.\ 3.7 per episode). At 1.5\,s delay, the turning-room reserve has no effect ($p = 0.87$), consistent with Table~\ref{tab:delay}.
+\end{enumerate}
+
+Finally, we tested our LiDAR safety filter on 13 real-world recorded traffic replays (3 Waymo and 10 nuScenes scenes; Table~\ref{tab:realworld}). The filter runs at 0.045\,ms/step and raises crash-free replays from 61.5\% to 76.9\%, though with $n = 13$ the confidence intervals overlap widely; we treat this strictly as a real-sensor compatibility check rather than a statistical claim.
+
+\begin{table}[t]
+\centering
+\caption{Qualitative real-world replay compatibility check (3 Waymo + 10 nuScenes scenes). Wide, overlapping intervals reflect $n = 13$.}
+\label{tab:realworld}
+\footnotesize
+\begin{tabular}{@{}lr@{}}
+\toprule
+Method & Crash-free (13 scenes) \\
+\midrule
+LiDAR safety filter + tracker & 76.9\% [49.7, 91.8] \\
+Unshielded tracker & 61.5\% [35.5, 82.3] \\
+Constant throttle & 30.8\% [12.7, 57.6] \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ==============================================================================
+\section{Discussion and Limitations}
+% ==============================================================================
+
+\textbf{What actually drives performance.} Putting three layers together can easily obscure which layer deserves credit. Our controlled ablations assign credit cleanly: Layer~1 provides geometric safety (cutting any-cost episodes from 17.0\% to 3.0\% on SafeMetaDrive and lifting \texttt{roundabout-v1} by +17 points via the crossing guard); Layer~2 executes smooth lane and speed tracking, and training PPO inside Layer~1 lets even zero-demo RL outperform privileged IDM; Layer~3a prevents freezing behind blocked lanes (+43.5 points completion), while the 6.5\,m reserve keeps that replanner usable past 4\,s of latency (+28 points at 6--8\,s); event triggering cuts slow-planner calls 57$\times$; and Layer~3b handles semantic cues that LiDAR cannot read.
+
+\textbf{Negative results worth noting.} Three mechanisms did not yield statistically significant gains in our tests: linear steering blending across lane switches ($p = 1.0$), turning-room reservation below 4\,s of delay ($p \ge 0.42$), and event triggering's safety over a fair shielded 10\,Hz timer ($p = 0.25$). Reporting these nulls clarifies exactly when each piece is worth its complexity.
+
+\textbf{Limitations.} Four practical limits remain:
+\begin{itemize}
+  \item \emph{Synthetic visuals:} Layer~3b evaluates MetaDrive camera renders with synthetic flaggers, signs, and rain rather than real dashcam footage.
+  \item \emph{VLM calibration:} The hold-release threshold ($P(\text{proceed}) \ge 0.47$) sits in a narrow probability band and would require recalibration for a different VLM.
+  \item \emph{Tight roundabout exits:} Even our best shielded PPO seeds exit the road on 1--2\% of maps, primarily on tight outer-lane roundabout entries.
+  \item \emph{Incomplete unseen-map VLM run:} While all 4,000 non-VLM control episodes on unseen maps 3000--3099 are complete, the 800-episode Qwen3-VL-8B evaluation on 3000--3099 awaits its final GPU run.
+\end{itemize}
+
+% ==============================================================================
+\section{Conclusion}
+% ==============================================================================
+
+We presented an observation-only three-layer driving architecture that pairs fast geometric safety (Layer~1), fast shielded RL control (Layer~2), and event-triggered geometric and visual routing (Layer~3). Across 200 unseen SafeMetaDrive maps, shielded PPO reaches 97.5\% average completion (98.0--98.5\% with 1.0\% safety violations on two of three seeds), and even pure from-scratch PPO with zero demonstrations reaches 89.3\% completion and 88.7\% zero-cost, outperforming privileged IDM and end-to-end Safe-RL baselines. Reserving 6.5\,m of turning room behind blockers prevents a 28-point stall cliff under 6--8\,s planning delays, and porting the stack to \texttt{highway-env} achieves 82.7\% crash-free driving with 57$\times$ fewer slow-planner calls. Together, these results show that clear separation of geometric safety, fast control, and selective semantic reasoning makes slow language models practical inside fast closed-loop driving.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}

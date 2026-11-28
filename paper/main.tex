@@ -1,0 +1,301 @@
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[margin=0.72in,columnsep=0.26in]{geometry}
+\usepackage{times}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[hidelinks]{hyperref}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{caption}
+
+\captionsetup{font=small,labelfont=bf}
+\setlist[itemize]{leftmargin=1.15em,itemsep=0.15em,topsep=0.25em,parsep=0pt}
+\setlist[enumerate]{leftmargin=1.3em,itemsep=0.15em,topsep=0.25em,parsep=0pt}
+\titleformat{\section}{\large\bfseries}{\thesection.}{0.45em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.45em}{}
+\titlespacing*{\section}{0pt}{0.85em}{0.3em}
+\titlespacing*{\subsection}{0pt}{0.55em}{0.2em}
+
+% Numbers still being computed. Search for \pend before submitting.
+\newcommand{\pend}[1]{\textcolor{red}{[#1]}}
+
+\title{\vspace{-1.2em}\Large\bfseries What Does a Vision-Language Model Add to a Self-Driving Car?\\
+Lessons from a Fast--Slow Driving System}
+
+\author{
+  Akash Ravi \qquad Harsh Shah \qquad Ved Chadderwala \\
+  \small CS 642: Robotics + Machine Learning \quad Course Project Report
+}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+We set out to build a car driven by three parts working together: a fast safety filter, a fast learned driver, and a slow vision-language model (VLM) that makes the big decisions, such as which lane to take or whether to stop. The VLM takes seconds to answer, so the filter and driver keep the car safe while it thinks. Our experiments taught us that the parts do not contribute equally. On 200 unseen SafeMetaDrive maps, the safety filter with a PPO driver finishes 98\% of routes and touches an object in only 1.3\% of drives, better than a rule-based driver that sees the simulator's object list (85\%) and than safe reinforcement learning (at most 60\%). The filter matters most when answers are slow: holding the car 6.5\,m further back while it waits keeps completion at 96--98\% with 6--8\,s delays, against about 70\% without. The VLM, however, usually does not help. Choosing lanes, it is worse than a two-line rule (91.5\% vs.\ 99.5\% of routes finished), mostly because it waits behind blockages when it could have changed lanes, and it only makes sensible choices at all when we give it the LiDAR distances as text. It is genuinely useful in one case: when the right action depends on something only a camera can read, such as a worker's \textsc{stop} sign. There it cuts violations from 13--14\% to 2.9\%, although it still misses 18 of 100 signs.
+\end{abstract}
+
+% ==============================================================================
+\section{Introduction}
+% ==============================================================================
+
+Driving needs both fast and slow decisions. Braking for a stopped car must happen many times per second. Reading a hand-held \textsc{stop} sign, or deciding how to get around a closed lane, sounds like a job for a vision-language model (VLM). But a VLM needs one to several seconds to answer~\citep{tian2024drivevlm,mei2024leapad,qian2024fasionad}.
+
+\textbf{What we planned.} We built a system with three parts that work together (Figure~\ref{fig:arch}):
+\begin{enumerate}
+  \item a \textbf{safety filter} that runs ten times per second on LiDAR and speed and stops the car from hitting anything;
+  \item a \textbf{driver}, a small neural network trained with PPO, that steers and accelerates;
+  \item a \textbf{planner}, a VLM, that is asked only when a big decision is needed: which lane to take when the lane ahead is blocked, and what to do about an unusual object.
+\end{enumerate}
+We expected the planner to be the star: it would make the smart decisions, and the filter would keep the car safe while it thought.
+
+\textbf{What we learned.} After testing every part on maps never used during development, the picture is different:
+\begin{itemize}
+  \item \textbf{The safety filter does most of the work.} With it, even a simple driver is safer than rule-based and learned baselines (Section~\ref{sec:filter}).
+  \item \textbf{Slow answers need extra room.} If the planner takes several seconds, the car must wait further back from an obstacle, or it ends up too close to steer around it (Section~\ref{sec:room}).
+  \item \textbf{The VLM is worse than a simple rule at choosing lanes.} It only makes sensible choices when we give it LiDAR numbers, and even then a two-line rule finishes more routes (Section~\ref{sec:lanes}).
+  \item \textbf{The VLM helps when something must be read.} A worker's \textsc{stop} sign looks like any person to LiDAR. Here the VLM is the only part that can tell what to do (Section~\ref{sec:signs}).
+\end{itemize}
+In short: use the VLM only for what a camera alone can tell you, and spend the engineering effort on the fast safety layer.
+
+% ==============================================================================
+\section{Related Work}
+% ==============================================================================
+
+Several systems pair a slow VLM with a fast controller: DriveVLM-Dual~\citep{tian2024drivevlm}, LeapAD~\citep{mei2024leapad}, DiLu~\citep{wen2024dilu}, FASIONAD~\citep{qian2024fasionad,qian2025fasionadpp} and AdaDrive~\citep{zhang2025adadrive}. They mostly ask how to make the slow model better or call it less often. We ask what the slow model adds at all, once a good fast layer is in place. Safety filters such as control barrier functions~\citep{ames2019cbf} keep a system safe at control rate, and Periotto et~al.~\citep{periotto2024mpccbf} enlarge safety margins under delay. Safe reinforcement learning methods such as PPO-Lagrangian~\citep{ray2019benchmarking} and CPO~\citep{achiam2017cpo}, implemented in OmniSafe~\citep{ji2024omnisafe}, learn to drive safely end to end; we compare against them on SafeMetaDrive~\citep{li2022metadrive}.
+
+% ==============================================================================
+\section{The System}
+% ==============================================================================
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig1_architecture.png}
+  \caption{The system. The driver proposes steering and throttle ten times per second; the safety filter limits them; the planner (a VLM) is asked only when needed, and its answer takes effect only after its real thinking time.}
+  \label{fig:arch}
+\end{figure}
+
+The car only uses its own sensors: 240 LiDAR distances plus speed, heading and road-edge distances (259 numbers), and a camera image when the VLM is asked. Nothing reads the simulator's list of objects. From the LiDAR we work out how many lanes there are and how much free space each lane has ahead of and behind the car.
+
+\textbf{Safety filter.} Every 0.1\,s it limits what the driver asks for:
+\begin{itemize}
+  \item \emph{Speed limit:} drive only as fast as lets the car stop 3.2\,m behind whatever is ahead in its lane, and slow down for bends.
+  \item \emph{Extra room while waiting:} while the planner is thinking, stop 6.5\,m further back (Section~\ref{sec:geometry} explains why).
+  \item \emph{Road edge:} steer back if the car gets within 1.65\,m of the edge.
+  \item \emph{Late answers are re-checked:} a lane change is made only if the new lane is still clear when the answer arrives.
+  \item \emph{Crossing traffic:} track nearby objects over the last 0.8\,s and yield to anything about to cross the car's path, for example at roundabouts.
+\end{itemize}
+
+\textbf{Driver.} A small neural network ($64\times64$) maps 12 numbers (where the target lane is, current and allowed speed, upcoming bends, road edges) to steering and throttle. We trained it with PPO~\citep{schulman2017ppo} on 100 training maps \emph{with the safety filter switched on}, so it never has to learn emergency braking by crashing. It starts from 30{,}000 steps copied from a hand-written lane-following controller and then trains for 500{,}000 steps.
+
+\textbf{Planner.} We use \texttt{Qwen3-VL-8B-Instruct}~\citep{bai2025qwen} without any fine-tuning. It is asked two kinds of question:
+\begin{itemize}
+  \item \emph{Which lane?} When the lane ahead is blocked. It sees the front camera image and a line of text with the LiDAR free distances in each lane, describes the lanes in a sentence or two, and answers \emph{stay}, \emph{left} or \emph{right}. This takes about 2\,s.
+  \item \emph{What about this object?} When an unusual object appears (flagged by an image anomaly detector~\citep{roth2022patchcore,oquab2024dinov2} or by LiDAR). It answers \emph{continue}, \emph{careful}, \emph{stop}, \emph{left} or \emph{right}. While stopped, it is asked again whether the car may go.
+\end{itemize}
+As a cheap alternative for lane choice we use a simple rule: move to the neighbouring lane with the most free space.
+
+% ==============================================================================
+\section{Why Slow Answers Need Extra Room}
+\label{sec:geometry}
+% ==============================================================================
+
+Imagine a stopped car blocking our lane. A normal safety filter lets us roll up to 3.2\,m behind it. To change lanes, we must move sideways about 2.6\,m without clipping its corner. A car that turns as sharply as it can (turning radius about 3.9\,m) needs roughly $\sqrt{2 \times 3.9 \times 2.6} \approx 4.5$\,m of space ahead to do that, and a smooth lane change needs more.
+
+If the planner answers within a second or two, we are still far back and this never matters. If it takes 4--8\,s, we have already stopped 3.2\,m behind the obstacle when the answer ``go left'' arrives. The answer is correct and safe, but we cannot carry it out. Waiting 6.5\,m further back while the planner thinks keeps the lane change possible.
+
+% ==============================================================================
+\section{How We Tested}
+% ==============================================================================
+
+We chose every setting, prompt and model checkpoint on development maps, then ran each final test once on maps we had never used (Table~\ref{tab:splits}). We report 95\% confidence intervals and, when comparing two methods on the same maps, an exact McNemar test.
+
+\begin{table}[t]
+\centering
+\caption{Which maps were used for what.}
+\label{tab:splits}
+\footnotesize
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lll@{}}
+\toprule
+Benchmark & Maps & Use \\
+\midrule
+SafeMetaDrive & 0--99 & Training \\
+SafeMetaDrive & 100--149, 500--549, 600--649 & Development \\
+Unusual-object scenes & 1000--1049 ($\times$8 scenes) & Development \\
+\midrule
+\textbf{SafeMetaDrive} & \textbf{2000--2199} & \textbf{Final test} \\
+\textbf{Unusual-object scenes} & \textbf{3000--3099 ($\times$8 scenes)} & \textbf{Final test} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\textbf{SafeMetaDrive}~\citep{li2022metadrive} generates roads with traffic, broken-down cars, cones and barriers. A route is \emph{finished} if the car reaches the end, and \emph{finished cleanly} if it does so without touching anything. We compare against MetaDrive's IDM rule-based driver, which is allowed to read the simulator's object list, and against PPO-Lagrangian and CPO from OmniSafe, which see the same 259 numbers as our system (three training seeds each).
+
+\textbf{Unusual-object scenes} add one object to a SafeMetaDrive road: a worker holding a sign that shows \textsc{stop} and later \textsc{slow}, a road closure on a wet road, a pedestrian in the lane, a lane-closed sign, a roadside billboard, a pedestrian on the shoulder, rain, or nothing. The last four should not make the car stop.
+
+% ==============================================================================
+\section{What We Learned}
+% ==============================================================================
+
+\subsection{The safety filter does most of the work}
+\label{sec:filter}
+
+\begin{table*}[t]
+\centering
+\caption{SafeMetaDrive, 200 unseen maps. Lanes are chosen by the simple rule. Brackets: 95\% confidence intervals. Last column: maps where only our system (left) or only the other method (right) finished cleanly, with McNemar $p$, compared with the PPO driver, seed 0.}
+\label{tab:smd}
+\scriptsize
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lrrrl@{}}
+\toprule
+Method & Finished & Finished cleanly & Touched something & Paired \\
+\midrule
+\textbf{Filter + PPO driver, seed 0} & \textbf{99.5\%} [97.2, 99.9] & \textbf{98.5\%} [95.7, 99.5] & \textbf{1.5\%} [0.5, 4.3] & --- \\
+\textbf{Filter + PPO driver, seed 1} & 99.0\% [96.4, 99.7] & 98.5\% [95.7, 99.5] & 1.0\% [0.3, 3.6] & 2 / 2, $p = 1$ \\
+\textbf{Filter + PPO driver, seed 2} & 95.5\% [91.7, 97.6] & 94.5\% [90.4, 96.9] & 1.5\% [0.5, 4.3] & 10 / 2, $p = 0.04$ \\
+Filter + hand-written driver & 97.5\% [94.3, 98.9] & 97.0\% [93.6, 98.6] & 3.0\% [1.4, 6.4] & 5 / 2, $p = 0.45$ \\
+Filter + PPO from scratch (no copying, average of 3 seeds) & 89.3\% & 88.7\% & 4.7\% & each seed $p \le 0.002$ \\
+\midrule
+\multicolumn{5}{@{}l}{\emph{Remove one part (PPO driver, seed 0)}} \\
+\quad no crossing-traffic check & 96.0\% [92.3, 98.0] & 93.5\% [89.2, 96.2] & 6.0\% [3.5, 10.2] & 12 / 2, $p = 0.013$ \\
+\quad no safety filter & 98.0\% [95.0, 99.2] & 84.0\% [78.3, 88.4] & 16.0\% [11.6, 21.7] & 32 / 3, $p = 4 \times 10^{-7}$ \\
+\quad no lane changes & 55.5\% [48.6, 62.2] & 55.0\% [48.1, 61.7] & 1.5\% [0.5, 4.3] & 87 / 0, $p = 10^{-26}$ \\
+\midrule
+IDM (reads the simulator's object list) & 85.0\% [79.4, 89.3] & 79.5\% [73.4, 84.5] & 20.5\% [15.5, 26.6] & 40 / 2, $p = 4 \times 10^{-10}$ \\
+PPO-Lagrangian, best of 3 seeds & 60.5\% [53.6, 67.0] & 50.5\% [43.6, 57.4] & 49.5\% [42.6, 56.4] & 96 / 0, $p = 3 \times 10^{-29}$ \\
+CPO, best of 3 seeds & 53.5\% [46.6, 60.3] & 43.5\% [36.8, 50.4] & 45.0\% [38.3, 51.9] & 111 / 1, $p = 4 \times 10^{-32}$ \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+Table~\ref{tab:smd} shows the main result. With the safety filter, the PPO driver finishes 98.0\% of routes on average over three training seeds and touches something in only 1.3\% of drives. IDM, which reads the simulator's object positions, finishes 85\% and touches something in 20.5\%. The safe reinforcement learning methods, which must learn braking, steering and lane choice all at once, never finish more than 60.5\%.
+
+Three findings show that the filter, not the learning, is what makes the difference:
+\begin{itemize}
+  \item A hand-written driver inside the same filter does just as well as PPO (97.5\% finished, difference not significant).
+  \item Even PPO trained from random weights, with no examples to copy, finishes 89.3\% inside the filter, still ahead of IDM and safe RL.
+  \item Removing the filter while keeping the trained PPO driver raises contacts from 1.5\% to 16.0\%. Removing just the crossing-traffic check raises them to 6.0\%, mostly side impacts at roundabouts.
+\end{itemize}
+Lane changes also matter: without them the car stays safe but waits behind blockages until time runs out, finishing only 55.5\% of routes.
+
+\subsection{Slow answers need extra room}
+\label{sec:room}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig3_delay_reserve.png}
+  \caption{Routes finished on the 200 test maps as the lane decision is delayed, with and without 6.5\,m of extra room while waiting. PPO driver, seed 0. Shaded: 95\% confidence intervals.}
+  \label{fig:delay}
+\end{figure}
+
+To see what slow answers do, we delayed the lane decision by 0 to 8 seconds (Figure~\ref{fig:delay}). With answers within 1\,s, the extra room makes no difference. From 2\,s it starts to matter (99.0\% vs.\ 95.0\% finished, $p = 0.02$), and at 6--8\,s the car without extra room gets stuck behind about a third of the blockages: 68.5--70.5\% finished, against 96.0--98.0\% with the extra room ($p < 10^{-14}$). The hand-written driver shows the same pattern. This matches the geometry of Section~\ref{sec:geometry}: extra room only helps once the answer is slow enough for the car to reach the obstacle first.
+
+\subsection{The VLM chooses lanes worse than a simple rule}
+\label{sec:lanes}
+
+\begin{table}[t]
+\centering
+\caption{Who chooses the lane: the simple rule or the VLM. Same 200 test maps, same filter and PPO driver. The VLM's answers take effect after its real thinking time.}
+\label{tab:lanes}
+\footnotesize
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Lane choice by & Finished & Touched something \\
+\midrule
+Simple rule & \textbf{99.5\%} [97.2, 99.9] & 1.5\% [0.5, 4.3] \\
+VLM (camera + LiDAR text) & 91.5\% [86.8, 94.6] & 1.0\% [0.3, 3.6] \\
+VLM, no extra room & 87.5\% [82.2, 91.4] & 1.0\% [0.3, 3.6] \\
+VLM, camera only & 94.5\% [90.4, 96.9] & 1.5\% [0.5, 4.3] \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+We expected the VLM to be a good lane planner, since it can see the road. It was not.
+
+\textbf{Getting it to work at all was hard.} On 203 moments from the development maps where a lane decision was needed, we tried several ways of asking:
+\begin{itemize}
+  \item Asked for a one-letter answer, the VLM ignored the picture and followed the wording. With neutral wording it said ``stay'' every time, even when stopped behind cones with the next lane empty. When told to keep making progress, it said ``change lanes'' 99\% of the time, even into blocked lanes.
+  \item Allowed to describe the scene first, but with only the camera, it agreed with the simple rule only 31\% of the time.
+  \item Only when we also gave it the LiDAR distances as text did it make sensible choices (85\% agreement with the rule).
+\end{itemize}
+
+\textbf{Even then, it is worse than the rule} (Table~\ref{tab:lanes}). On the 200 test maps the rule finishes 99.5\% of routes and the VLM 91.5\%: the rule finished 17 maps the VLM did not, and the VLM only 1 the rule did not ($p = 0.0001$). The VLM was asked about 4 times per drive and took about 2\,s per answer. Every one of its failures was a timeout, not a crash: it answered ``stay'' 480 times when the rule would have changed lanes, so the car waited behind blockages until time ran out. Once the VLM needs LiDAR numbers to choose a lane, a two-line rule that reads the same numbers does the job better, faster and for free.
+
+What the experiment does show is that the safety filter keeps a slow, imperfect planner safe. In every setting the car touched something in only 1.0--1.5\% of drives, the same as with the rule. The camera-only VLM, which often asked to change into lanes it could not judge, requested 531 lane changes; the filter's fresh check refused 198 of them, and the car never crashed because of a bad answer. Removing the extra room lowered completion from 91.5\% to 87.5\%, a difference that is not significant ($p = 0.10$) at the VLM's 2\,s answer time, consistent with Figure~\ref{fig:delay}.
+
+\subsection{Where the VLM helps: reading signs}
+\label{sec:signs}
+
+\begin{table*}[t]
+\centering
+\caption{Unusual-object scenes, 100 unseen maps $\times$ 8 scenes (800 drives per row). All rows share the safety filter and driver; only the handling of unusual objects differs. \emph{Violation}: any contact, or driving past the worker while the sign shows \textsc{stop}. \emph{Needless stop}: stopped more than 3\,s next to something harmless. Last column: McNemar test on violations against the VLM.}
+\label{tab:irregular}
+\footnotesize
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lrrrrl@{}}
+\toprule
+How unusual objects are handled & Violations & Drove past \textsc{stop} & Needless stops & Stuck at the worker & Paired \\
+\midrule
+\textbf{Ask the VLM} & \textbf{2.9\%} [1.9, 4.3] & 18/100 & 1.4\% [0.8, 2.4] & 13/100 & --- \\
+Ignore them & 14.1\% [11.9, 16.7] & 99/100 & 0.9\% [0.4, 1.8] & 0/100 & $p = 4 \times 10^{-24}$ \\
+Always drive carefully & 12.8\% [10.6, 15.2] & 98/100 & 1.0\% [0.5, 2.0] & 0/100 & $p = 5 \times 10^{-21}$ \\
+Slow down for any new object (LiDAR) & 12.9\% [10.7, 15.4] & 98/100 & 0.8\% [0.3, 1.6] & 0/100 & $p = 3 \times 10^{-21}$ \\
+Stop for any new object (LiDAR) & 0.2\% [0.1, 0.9] & 0/100 & 35.1\% [31.9, 38.5] & 100/100 & $p = 6 \times 10^{-6}$ \\
+Perfect labels (upper bound) & 0.8\% [0.3, 1.6] & 0/100 & 0.9\% [0.4, 1.8] & 0/100 & $p = 9 \times 10^{-4}$ \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+The one place the VLM clearly earns its keep is when the right action depends on something only a camera can read. To LiDAR, a road worker holding a \textsc{stop} sign looks just like a pedestrian standing at the roadside. So every LiDAR-only option that keeps moving drives straight past the sign, 98--99 times out of 100 (Table~\ref{tab:irregular}). The only LiDAR option that obeys the sign stops for \emph{every} new object, which means pointless stops in 35\% of drives and never getting past the worker.
+
+Asking the VLM fixes most of this. The car obeys the sign on 82 of 100 maps, waits a median 17\,s, and moves on once the sign turns to \textsc{slow} on 69 of them. It does not stop more often for harmless billboards or pedestrians (1.4\% vs.\ 0.8--1.0\%). Overall violations fall from 12.8--14.1\% to 2.9\%.
+
+It is still far from perfect: it misread \textsc{stop} as ``careful'' on 18 maps and never let the car go on 13. A bigger model did not help: on development images, Qwen3-VL-32B and 30B-A3B read the sign correctly less often than the 8B model at the distances that matter (61\% and 33\% vs.\ 82\% at 15--25\,m). These runs used the hand-written driver; the filter and planner are the same as above.
+
+% ==============================================================================
+\section{Discussion}
+% ==============================================================================
+
+We started out thinking of the VLM as the brain of the car and the other layers as support. We now think it is the other way around. The fast safety filter is what keeps the car safe, and it is what makes a slow planner usable at all, by holding the car where the planner's answer can still be carried out. For decisions that can be made from distances, such as lane choice, a simple rule on the same LiDAR data is better than the VLM: the VLM is too cautious, and its caution costs routes, not safety. The VLM is worth its cost only for questions that need a picture: reading a sign, a hand signal, or anything else that LiDAR sees as just another shape.
+
+\textbf{Things that did not matter.} Smoothing the steering during lane changes made no difference ($p = 1$). The extra room made no difference for answers within 1\,s. Bigger VLMs did not read signs better.
+
+% ==============================================================================
+\section{Limitations}
+% ==============================================================================
+
+\begin{itemize}
+  \item \textbf{Simulation only.} All camera images are MetaDrive renders with synthetic signs and rain. We did not test on real camera or LiDAR data.
+  \item \textbf{One VLM.} We only tested the Qwen3-VL family without fine-tuning. A model trained for driving might choose lanes better.
+  \item \textbf{The VLM still makes sign mistakes.} It drives past 18 of 100 \textsc{stop} signs, and its ``may the car go?'' threshold would need re-tuning for another model.
+  \item \textbf{Remaining failures.} About 1--2\% of maps still end with the car leaving the road at tight roundabout entries.
+\end{itemize}
+
+% ==============================================================================
+\section{Conclusion}
+% ==============================================================================
+
+We built a car with a fast safety filter, a fast PPO driver and a slow VLM planner. The filter turned out to do most of the work: with it, a small PPO driver beats a rule-based driver that sees the simulator's objects and beats safe reinforcement learning, and holding the car 6.5\,m back while waiting keeps slow decisions usable. The VLM chose lanes worse than a simple rule, though the filter kept it safe. It was worth having only when the car had to read something, like a \textsc{stop} sign, that LiDAR cannot.
+
+\appendix
+\section{Additional Results}
+
+\textbf{A different simulator (highway-env).} We rebuilt the safety filter, crossing-traffic check, extra room and event-triggered planner for \texttt{highway-env}~\citep{leurent2018highwayenv} and tested on 200 new seeds in each of its highway, merge and roundabout tasks (600 drives per method, 1.5\,s planner delay). Our system drove without crashing in 82.7\% of drives. Without the crossing-traffic check, roundabout success fell from 67.5\% to 50.5\% ($p = 2 \times 10^{-5}$ overall). A planner asked every step behind the same filter was about as safe (80.8\%, $p = 0.25$) but needed 57 times more planner calls (210.7 vs.\ 3.7 per drive), so waking the planner only when needed saves effort without costing safety. At 1.5\,s delay the extra room made no difference ($p = 0.87$), as on SafeMetaDrive. These runs used a separate, simpler implementation of the same ideas and no VLM.
+
+\textbf{Recorded real traffic.} MetaDrive ships 13 scenes in which the other cars replay real recorded trajectories from Waymo~\citep{ettinger2021waymo} and nuScenes~\citep{caesar2020nuscenes}. The sensors are still simulated. The LiDAR safety filter avoided crashes in 10 of 13 scenes, against 8 of 13 without it. With only 13 scenes the confidence intervals overlap widely (49.7--91.8\% vs.\ 35.5--82.3\%), so we draw no conclusion from this.
+
+\textbf{Hand-written driver.} With the hand-written driver instead of PPO, the ablations and delay sweep tell the same story: removing the filter raises contacts from 3.0\% to 17.0\% ($p = 2.5 \times 10^{-7}$), removing the crossing-traffic check raises them to 8.5\% ($p = 0.013$), and at 6--8\,s delay the extra room keeps completion at 95.0--96.5\% against 67.0--67.5\% without it ($p < 10^{-15}$).
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}

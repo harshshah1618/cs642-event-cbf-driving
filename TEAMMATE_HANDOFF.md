@@ -1,4 +1,36 @@
-# Teammate handoff: paper-ready evaluation (updated 2026-11-26)
+# Teammate handoff: paper-ready evaluation (updated 2026-11-28)
+
+Branch **`vlm-lane-planner`** (built on Ved's `ved-irregular-escalation`, which includes `harsh-testing`).
+Read [reports/PAPER-RESULTS.md](reports/PAPER-RESULTS.md) first. The rewritten paper is in
+`paper/main.tex` (old draft kept as `paper/main-draft-v1.tex`); red `\pend{}` marks numbers still missing.
+
+## What changed on 2026-11-28 (in plain words)
+
+- **One system, PPO first.** Table 1, the ablations and the delay sweep now all use the shielded PPO
+  driver (seed 0 as reference). The PPO rows were regenerated from the committed code and checkpoints;
+  the 2026-11-26 shielded-PPO numbers came from a slightly different code state and did not reproduce
+  (seed 0 is now 199/200 finished instead of 196/200). Regenerate with
+  `tools/final_eval.py --only "shielded PPO v2" "from-scratch PPO" "PPO driver"`
+  after downloading `skills-v2-shielded/` and `skills-v2-scratch-1m/` from the `cs642-safemetadrive` volume
+  (Harsh's workspace) into `runs/safemetadrive/`.
+- **The VLM now also chooses lane changes** ([vlm_lanes.py](driving/safemetadrive/vlm_lanes.py)). When the
+  lane ahead is blocked, Qwen3-VL-8B gets the front camera, the lane position and the LiDAR lane distances
+  as text, reasons briefly, and answers stay/left/right after its real ~2 s inference time; the safety
+  filter keeps the extra room while it waits and checks the answer on arrival. Prompt chosen on dev frames
+  (evidence in `reports/final/evidence/dev-pilots/vlm-lanes/`): one-letter answers and camera-only
+  prompts did not work. Dev maps 100–149: VLM 94% finished = rule 94%.
+- **Final lane-planner run done** (PAPER-RESULTS Table 2b): rule 99.5%, VLM 91.5% (worse, p = 0.0001; all
+  failures are timeouts from too many "stay" answers), camera-only VLM 94.5%, VLM without extra room 87.5%;
+  contacts 1.0–1.5% everywhere. The paper is rewritten around this ("the filter does most of the work; the
+  VLM helps only when something must be read"). Ran in **Ved's workspace** (`ved29022004`, profile `ved-shared`, volume `cs642-irregular`, folder
+  `lanes/final-ppo0/`), frozen at commit `1de5357`. A ~1-minute accidental start in Harsh's workspace was
+  stopped and its partial output deleted unread.
+- **CPO check:** CPO 5M seed 1 finishes 52% on its own training maps 0–49, the same as on the test maps
+  (53.5%), so its weak result is real (not overfitting, not an evaluation bug).
+
+---
+
+## Previous handoff (2026-11-26)
 
 Branch **`harsh-testing`**. Read [reports/PAPER-RESULTS.md](reports/PAPER-RESULTS.md) first: it holds
 the protocol, every final table that exists so far, and the limitations. Older reports carry a

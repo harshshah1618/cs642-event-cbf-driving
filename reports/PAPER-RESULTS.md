@@ -94,6 +94,36 @@ All methods see the same 259-float LiDAR + ego-state observation except IDM (pri
 
 ---
 
+## Table 2b. VLM as the Lane-Change Planner (Same 200 Maps, 2000–2199)
+
+Same environment build, same filter and shielded PPO driver (seed 0); only the lane planner differs.
+Qwen3-VL-8B gets the front camera, lane position and LiDAR lane distances as text, reasons briefly, and
+answers stay/left/right after its measured inference time (~2 s). Prompt chosen on dev maps 100–149
+(`reports/final/evidence/dev-pilots/vlm-lanes/`). Frozen at `1de5357`; run once on 2026-11-28 in Ved's
+workspace. Evidence: `reports/final/evidence/vlm-lanes-2000-2199.json.gz`.
+
+| Lane planner | n | Finished | Zero-cost finished | Any-cost episodes | Mean cost [95% CI] | Questions/ep | Lane changes/ep | Median latency (s) | Agrees with rule | Paired vs rule (zero-cost) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| rule | 200 | 99.5% [97.2, 99.9] | 98.5% [95.7, 99.5] | 1.5% [0.5, 4.3] | 0.025 [0.000, 0.060] | 0.0 | 1.97 | nan | nan |  |
+| vlm | 200 | 91.5% [86.8, 94.6] | 90.5% [85.6, 93.8] | 1.0% [0.3, 3.6] | 0.015 [0.000, 0.040] | 4.3 | 1.42 | 1.93 | 0.36 | rule-only 17 / VLM-only 1, p=0.00014 (n=200) |
+| vlm-camera-only | 200 | 94.5% [90.4, 96.9] | 93.0% [88.6, 95.8] | 1.5% [0.5, 4.3] | 0.025 [0.000, 0.060] | 3.4 | 1.67 | 2.13 | 0.35 | rule-only 12 / VLM-only 1, p=0.0034 (n=200) |
+| vlm-noreserve | 200 | 87.5% [82.2, 91.4] | 86.5% [81.1, 90.6] | 1.0% [0.3, 3.6] | 0.015 [0.000, 0.040] | 3.5 | 1.41 | 2.06 | 0.42 | rule-only 25 / VLM-only 1, p=8e-07 (n=200) |
+
+vlm: 853 questions; answers {'stay': 551, 'left': 168, 'right': 134}; lane changes asked 302, passed the safety filter's gap check 284.
+
+vlm-camera-only: 683 questions; answers {'stay': 152, 'left': 294, 'right': 237}; lane changes asked 531, passed the safety filter's gap check 333.
+
+vlm-noreserve: 704 questions; answers {'stay': 391, 'left': 174, 'right': 139}; lane changes asked 313, passed the safety filter's gap check 282.
+
+**Reading.** The VLM is worse than the two-line LiDAR rule at choosing lanes (91.5% vs 99.5% finished,
+`p = 0.0001`). All 17 VLM failures are timeouts with no contact: it answered "stay" 480 times when the rule
+would have changed lanes. The safety filter kept every setting safe (1.0–1.5% episodes with contact). The
+camera-only VLM asked for 531 lane changes and the filter's fresh gap check refused 198. Removing the extra
+room: 91.5% → 87.5% (paired `p = 0.10`, not significant at ~2 s answers). The rule arm reproduces Table 1's
+PPO seed 0 row exactly (99.5% / 98.5% / 1.5%), so the camera-enabled environment matches.
+
+---
+
 ## Table 3. Irregular Visual Scenes (`3000–3099`, 100 Untouched Maps × 8 Scenes)
 
 Every arm uses the same Layers 1–2 (LiDAR safety filter + crossing guard, analytic tracker) on the
