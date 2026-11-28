@@ -72,13 +72,16 @@ SHORT = {
 
 
 def prompt(lane: int, n_lanes: int, speed_mps: float, order: list[str], gaps: dict | None = None,
-           variant: str = "v1", front_only: bool = False, stopped_s: float = 0.0) -> str:
+           variant: str = "v1", front_only: bool = False, stopped_s: float = 0.0,
+           text_only: bool = False) -> str:
     """Lane question. Variants are compared on development frames (tools/vlm_lanes_screen.py)."""
     desc = DESCRIPTIONS if variant == "v1" else SHORT
     options = "\n".join(f"{LETTERS[i]}. {desc[a]}" for i, a in enumerate(order))
     view = ("The image is the view from the car's forward-facing camera.\n" if front_only else
             "The image shows two camera views: the top part looks forward from the car and the "
             "bottom part looks backward.\n")
+    if text_only:  # same question without a picture (the LiDAR text is the only information)
+        view = "No camera image is available; use the measurements below.\n"
     situation = (f"The car is travelling at {speed_mps * 3.6:.0f} km/h in {lane_side(lane, n_lanes)} "
                  f"of a {n_lanes}-lane road. Something ahead in the car's lane is close or slow.\n")
     if variant in ("v3", "v4") and stopped_s >= 1.0:
@@ -108,6 +111,7 @@ class LanePlannerConfig:
     front_only: bool = False        # show only the front camera
     reason: bool = False            # let the model think in a few sentences before the letter
     max_new_tokens: int = 160
+    text_only: bool = False         # no image: same model, same text (isolates the camera's value)
 
 
 class LaneVLM:
@@ -137,10 +141,12 @@ class LaneVLM:
         import torch
 
         b = self.base
-        content = [{"type": "image", "image": image}, {"type": "text", "text": text}]
+        content = ([] if image is None else [{"type": "image", "image": image}]) + \
+            [{"type": "text", "text": text}]
         chat = b.processor.apply_chat_template([{"role": "user", "content": content}],
                                                tokenize=False, add_generation_prompt=True)
-        inputs = b.processor(text=[chat], images=[image], return_tensors="pt").to("cuda")
+        inputs = b.processor(text=[chat], images=None if image is None else [image],
+                             return_tensors="pt").to("cuda")
         with torch.inference_mode():
             out = b.model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
         return b.processor.batch_decode(out[:, inputs["input_ids"].shape[1]:],
@@ -159,13 +165,16 @@ class LanePlanner:
 
         c = self.cfg
         started = time.monotonic()
+        if c.text_only:
+            image = None
         if c.front_only and image is not None:
             image = front_part(image)
         total: dict[str, float] = {}
         if c.reason:  # one order, free reasoning, then a final letter
             order = option_order(lane, n_lanes)
             text = prompt(lane, n_lanes, speed_mps, order, gaps if c.lidar_text else None,
-                          variant=c.variant, front_only=c.front_only, stopped_s=stopped_s)
+                          variant=c.variant, front_only=c.front_only, stopped_s=stopped_s,
+                          text_only=c.text_only)
             text = text.replace("Answer with the single letter of the best option.", REASON_SUFFIX)
             reply = self.scorer.generate(image, text, c.max_new_tokens)
             action = parse_reply(reply, order)
