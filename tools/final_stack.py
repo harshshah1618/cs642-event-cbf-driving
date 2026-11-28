@@ -179,7 +179,17 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=15)
     ap.add_argument("--out", default="runs/final-stack")
     ap.add_argument("--report")
+    ap.add_argument("--collect", help="merge GPU shard files downloaded from the Modal volume")
     args = ap.parse_args()
+    if args.collect:
+        src = Path(args.collect)
+        out = Path(args.out) / src.name
+        out.mkdir(parents=True, exist_ok=True)
+        for key_dir in sorted(p for p in src.iterdir() if p.is_dir()):
+            rows = [x for f in sorted(key_dir.glob("*.json")) for x in json.loads(f.read_text())]
+            (out / f"{key_dir.name}.json").write_text(json.dumps(rows))
+        report(out)
+        return
     if args.report:
         report(Path(args.report))
         return
@@ -190,10 +200,10 @@ def main() -> None:
     tasks = []
     for k in keys:
         for t in tasks_for(k, args.maps, args.driver_seeds):
-            if args.limit:
-                t["seeds"] = t["seeds"][:args.limit]
-                if t["seeds"][0] >= MAPS[args.maps][ROWS[k]["kind"]][0] + args.limit:
+            if args.limit:  # smoke: first `limit` maps of the first shard of each group only
+                if t["seeds"][0] != MAPS[args.maps][ROWS[k]["kind"]][0]:
                     continue
+                t["seeds"] = t["seeds"][:args.limit]
             tasks.append(t)
     out = Path(args.out) / args.maps
     out.mkdir(parents=True, exist_ok=True)
